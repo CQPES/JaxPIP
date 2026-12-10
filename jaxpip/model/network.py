@@ -4,10 +4,12 @@ from typing import List, Literal, Tuple, Union
 
 import equinox as eqx
 import jax
-import numpy as np
+from jax import custom_batching
 from jax import numpy as jnp
+import numpy as np
 
 from jaxpip.descriptor import PolynomialDescriptor
+from jaxpip.descriptor._plan import has_ad_tracer, is_export_or_symbolic_tracing
 from jaxpip.model.activation import ISRU
 
 
@@ -31,35 +33,37 @@ class FeatureScaler(eqx.Module):
         self.V_min = jnp.asarray(V_min)
         self.V_max = jnp.asarray(V_max)
 
+    def scale_and_offset(self, dtype) -> Tuple[jax.Array, jax.Array]:
+        p_min = self.p_min.astype(dtype) if self.p_min.dtype != dtype else self.p_min
+        p_max = self.p_max.astype(dtype) if self.p_max.dtype != dtype else self.p_max
+        two = jnp.asarray(2.0, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        eps = jnp.asarray(self.eps, dtype=dtype)
+        scale = two / (p_max - p_min + eps)
+        offset = -one - p_min * scale
+        return scale, offset
+
     def rescale_p(
         self,
         p: jax.Array,
     ) -> jax.Array:
-        return (
-            2.0 * (p - self.p_min) / (self.p_max - self.p_min + self.eps) - 1.0
-        )
+        scale, offset = self.scale_and_offset(p.dtype)
+        return p * scale + offset
 
     def unscale_V(
         self,
         V_scaled: jax.Array,
     ) -> jax.Array:
-        return (
-            0.5 * V_scaled * (self.V_max - self.V_min + self.eps)
-            + (self.V_max + self.V_min) / 2.0
-        )
+        dt = V_scaled.dtype
+        v_min = self.V_min.astype(dt) if self.V_min.dtype != dt else self.V_min
+        v_max = self.V_max.astype(dt) if self.V_max.dtype != dt else self.V_max
+        half = jnp.asarray(0.5, dtype=dt)
+        eps = jnp.asarray(self.eps, dtype=dt)
+        return V_scaled * (half * (v_max - v_min + eps)) + half * (v_max + v_min)
 
 
 class PolynomialNeuralNetwork(eqx.Module):
-    """Polynomial Neural Network
-
-    Attributes:
-        descriptor (PolynomialDescriptor): Descriptor that transforms Cartesian
-            coordinates into polynomials.
-        layers (eqx.nn.Sequential): Neural network with polynomial as
-            input.
-        scaler: FeatureScaler
-        dtype (jnp.dtype): Numerical precision inherited from descriptor.
-    """
+    """Polynomial Neural Network"""
 
     descriptor: PolynomialDescriptor = eqx.field(static=True)
     layers: eqx.nn.Sequential
@@ -82,11 +86,9 @@ class PolynomialNeuralNetwork(eqx.Module):
             activation if isinstance(activation, str) else "custom"
         )
 
-        # inherit descriptor's dtype
         _dtype = descriptor.dtype
         self.dtype = _dtype
 
-        # drop the first element, always 1.0
         num_inputs = descriptor.feature_dim - 1
 
         self.scaler = FeatureScaler(
@@ -96,7 +98,6 @@ class PolynomialNeuralNetwork(eqx.Module):
             V_max=jnp.array(1.0),
         )
 
-        # build network
         layer_sizes = [num_inputs] + hidden_layers + [1]
         keys = jax.random.split(key, len(layer_sizes) - 1)
 
@@ -114,7 +115,6 @@ class PolynomialNeuralNetwork(eqx.Module):
         param_initializer = jax.nn.initializers.glorot_uniform()
 
         layers = []
-
         for i in range(len(layer_sizes) - 1):
             linear_layer = eqx.nn.Linear(
                 in_features=layer_sizes[i],
@@ -123,33 +123,22 @@ class PolynomialNeuralNetwork(eqx.Module):
                 dtype=_dtype,
                 key=keys[i],
             )
-
-            # Xavier
-
-            # 1. split key
             w_key, _ = jax.random.split(keys[i])
-
-            # 2. new weight and bias
             new_weight = param_initializer(
                 w_key,
                 shape=(layer_sizes[i + 1], layer_sizes[i]),
                 dtype=_dtype,
             )
-
             new_bias = jnp.zeros(
                 shape=(layer_sizes[i + 1],),
                 dtype=_dtype,
             )
-
-            # 3. update
             linear_layer = eqx.tree_at(
                 where=lambda layer: (layer.weight, layer.bias),
                 pytree=linear_layer,
                 replace=(new_weight, new_bias),
             )
-
             layers.append(linear_layer)
-
             if i < len(layer_sizes) - 2:
                 layers.append(activation_fn)
 
@@ -165,48 +154,28 @@ class PolynomialNeuralNetwork(eqx.Module):
         else:
             p_use = p_all
 
-        p_min = jnp.min(p_use, axis=0)
-        p_max = jnp.max(p_use, axis=0)
-
-        V_min = jnp.min(V_all)
-        V_max = jnp.max(V_all)
-
         new_scaler = FeatureScaler(
-            p_min=p_min,
-            p_max=p_max,
-            V_min=V_min,
-            V_max=V_max,
+            p_min=jnp.min(p_use, axis=0),
+            p_max=jnp.max(p_use, axis=0),
+            V_min=jnp.min(V_all),
+            V_max=jnp.max(V_all),
         )
-
-        new_model = eqx.tree_at(
+        return eqx.tree_at(
             where=lambda m: m.scaler,
             pytree=self,
             replace=new_scaler,
         )
 
-        return new_model
-
     def save(
         self,
         model_file: str = "jaxpip_network.eqx",
     ) -> str:
-        """Save Polynomial Neural Network to path.
-
-        Arguments:
-            model_file (str): Path to directory to store model.
-                Defaults to "jaxpip_network.eqx".
-
-        Returns:
-            model_file (str): Absolute path to saved model.
-        """
         model_file = os.path.abspath(model_file)
 
         hyperparams = {
-            # descriptor
             "alpha": float(self.descriptor.alpha),
             "decay_kernel": self.descriptor.decay_kernel,
             "dtype": jnp.dtype(self.dtype).name,
-            # network
             "hidden_layers": self._hidden_layers,
             "activation": self._activation_name,
         }
@@ -223,15 +192,6 @@ class PolynomialNeuralNetwork(eqx.Module):
         basis_file: str,
         model_file: str,
     ) -> "PolynomialNeuralNetwork":
-        """Initialize Polynomial Neural Network from file.
-
-        Arguments:
-            basis_file (str): Path to basis file (json or json.gz)
-            model_file (str): Path to saved model (eqx).
-
-        Returns:
-            Polynomial Neural Network
-        """
         basis_file = os.path.abspath(basis_file)
         model_file = os.path.abspath(model_file)
 
@@ -256,126 +216,121 @@ class PolynomialNeuralNetwork(eqx.Module):
 
         return model
 
+    def _prepare_first_layer_readout(self, dt):
+        plan = self.descriptor._plan
+        scale, offset = self.scaler.scale_and_offset(dt)
+        l0 = self.layers.layers[0]
+        w0 = l0.weight.astype(dt) if l0.weight.dtype != dt else l0.weight
+        b0 = l0.bias.astype(dt) if l0.bias.dtype != dt else l0.bias
+        W0_T = w0.T
+        A_full = jnp.vstack(
+            [jnp.zeros((1, W0_T.shape[1]), dtype=dt), scale[:, None] * W0_T]
+        )
+        b_eff = b0 + offset @ W0_T
+        return plan.prepare_readout_weights(A_full), b_eff
+
+    def _eval_tail_from_h0(self, h: jax.Array) -> jax.Array:
+        for layer in self.layers.layers[1:]:
+            h = layer(h)
+        return self.scaler.unscale_V(h[..., 0])
+
+    def _energy_from_y_ring(self, y: jax.Array, pb, pure_lax: bool = False) -> jax.Array:
+        plan = self.descriptor._plan
+        prep, b_eff = pb
+        h0 = plan.readout_from_y_prepared(y, prep, pure_lax=pure_lax) + b_eff
+        if h0.ndim == 1:
+            return self._eval_tail_from_h0(h0)
+        return jax.vmap(self._eval_tail_from_h0)(h0)
+
+    def _energy_from_u_1wave(self, u: jax.Array) -> jax.Array:
+        plan = self.descriptor._plan
+        p_full = plan._eval_p_from_u_1wave(u)
+        X = self.scaler.rescale_p(p_full[..., 1:])
+        if X.ndim == 1:
+            return self.scaler.unscale_V(self.layers(X)[0])
+        return jax.vmap(lambda x1: self.scaler.unscale_V(self.layers(x1)[0]))(X)
+
     def get_energy(
         self,
         xyz: jax.Array,
     ) -> jax.Array:
-        """Get potential energy of given xyz coordinates.
+        if is_export_or_symbolic_tracing(xyz) or self.descriptor.feature_dim <= 1:
+            p_full = self.descriptor(xyz)
+            X = self.scaler.rescale_p(p_full[1:])
+            y = self.layers(X)
+            return self.scaler.unscale_V(y[0])
 
-        Arguments:
-            xyz (jax.Array): Cartesian coordinates with shape (N_atom, 3).
-
-        Returns:
-            V (jax.Array): Potential energy.
-        """
-        # 1. xyz (in Angstrom) -> p
-        p_full = self.descriptor(xyz)
-        # drop first element, always 1.0
-        p = p_full[1:]
-
-        # 2. p -> X in [-1.0, 1.0]
-        X = self.scaler.rescale_p(p)
-
-        # 3. p -> y in [-1.0, 1.0]
-        y = self.layers(X)
-
-        # 4. y -> V (in eV)
-        V = self.scaler.unscale_V(y[0])
-
-        return V
+        plan = self.descriptor._plan
+        pb = self._prepare_first_layer_readout(xyz.dtype)
+        return self._energy_from_y_ring(plan.coords_to_y(xyz), pb)
 
     def get_energy_and_forces(
         self,
         xyz: jax.Array,
     ) -> Tuple[jax.Array, jax.Array]:
-        """Get potential energy and forces of given xyz coordinates.
+        if is_export_or_symbolic_tracing(xyz) or self.descriptor.feature_dim <= 1:
+            V, g = jax.value_and_grad(self.get_energy)(xyz)
+            return V, -(g - jnp.mean(g, axis=0))
 
-        Arguments:
-            xyz (jax.Array): Cartesian coordinates with shape (N_atom, 3).
+        plan = self.descriptor._plan
+        l0_w = self.layers.layers[0].weight
+        if plan._gpu_1wave_E_T is None or has_ad_tracer(xyz, l0_w):
+            pb = self._prepare_first_layer_readout(xyz.dtype)
+            return plan.energy_and_forces(
+                xyz, lambda yv: self._energy_from_y_ring(yv, pb)
+            )
 
-        Returns:
-            V (jax.Array): Potential energy.
-            f (jax.Array): Cartesian forces with shape (N_atom, 3).
-        """
-        V, g = jax.value_and_grad(self.get_energy)(xyz)
+        @custom_batching.custom_vmap
+        def _nn_ef_1d(x1: jax.Array) -> Tuple[jax.Array, jax.Array]:
+            if plan._should_use_gpu_1wave(1, x1.dtype):
+                return plan._energy_and_forces_from_u(x1, self._energy_from_u_1wave)
+            pb = self._prepare_first_layer_readout(x1.dtype)
+            return plan.energy_and_forces(
+                x1, lambda yv: self._energy_from_y_ring(yv, pb)
+            )
 
-        # handle (possible) net force problems
-        f = -(g - jnp.mean(g, axis=0))
+        @_nn_ef_1d.def_vmap
+        def _nn_ef_vmap(axis_size, in_b, xb):
+            if not in_b[0]:
+                v, f = _nn_ef_1d(xb)
+                return (v, f), (False, False)
+            if isinstance(axis_size, int) and plan._should_use_gpu_1wave(
+                axis_size, xb.dtype
+            ):
+                fn1 = lambda x1: plan._energy_and_forces_from_u(
+                    x1, self._energy_from_u_1wave
+                )
+                v_b, f_b = jax.vmap(fn1)(xb)
+                return (v_b, f_b), (True, True)
+            pb = self._prepare_first_layer_readout(xb.dtype)
+            fn_ring = lambda x1: plan.energy_and_forces(
+                x1, lambda yv: self._energy_from_y_ring(yv, pb)
+            )
+            v_b, f_b = jax.vmap(fn_ring)(xb)
+            return (v_b, f_b), (True, True)
 
-        return V, f
+        return _nn_ef_1d(xyz)
+
+    def _get_energy_forces_and_hessian(
+        self,
+        xyz: jax.Array,
+    ) -> Tuple[jax.Array, jax.Array, jax.Array]:
+        plan = self.descriptor._plan
+        if self.descriptor.feature_dim <= 1:
+            V, f = self.get_energy_and_forces(xyz)
+            H = jax.hessian(self.get_energy)(xyz).reshape((3 * xyz.shape[0],) * 2)
+            return V, f, H
+        if plan._should_use_gpu_1wave(1, xyz.dtype):
+            return plan.energy_forces_and_hessian_from_u_1wave(
+                xyz, self._energy_from_u_1wave
+            )
+        pb = self._prepare_first_layer_readout(xyz.dtype)
+        return plan.energy_forces_and_hessian_from_y(
+            xyz, lambda yv: self._energy_from_y_ring(yv, pb, pure_lax=True)
+        )
 
     def get_hessian(
         self,
         xyz: jax.Array,
     ) -> jax.Array:
-        """Get hessian matrix of given xyz coordinates.
-
-        Arguments:
-            xyz (jax.Array): Cartesian coordinates with shape (N_atom, 3).
-
-        Returns:
-            hess (jax.Array): Hessian matrix with shape (3 * N_atom, 3 * N_atom).
-        """
-        return jax.hessian(self.get_energy)(xyz).reshape(
-            (3 * xyz.shape[0],) * 2
-        )
-
-
-if __name__ == "__main__":
-    water_xyz = jnp.array(
-        [
-            [+0.00000000, +0.78383672, +0.44340501],  # H
-            [+0.00000000, -0.78383672, +0.44340501],  # H
-            [+0.00000000, +0.00000000, -0.11085125],  # O
-        ]
-    )
-
-    print(f"HHO xyz = {water_xyz}")
-
-    basis_set = [
-        [[0, 0, 0]],
-        [[0, 0, 1], [0, 1, 0]],  # r(HO) + r(HO)
-        [[1, 0, 0]],  # r(HH)
-        [[0, 1, 1]],  # r(HO) * r(HO)
-        [[1, 0, 1], [1, 1, 0]],  # r(HH) * r(HO) + r(HH) * r(HO)
-        [[0, 0, 2], [0, 2, 0]],  # r(HO)^2 + r(HO)^2
-        [[2, 0, 0]],  # r(HH)^2
-    ]
-
-    pip_a2b_2 = PolynomialDescriptor(
-        basis_set=basis_set,
-        alpha=1.0,
-        dtype=jnp.float64,
-    )
-
-    key = jax.random.PRNGKey(114514)
-
-    model = PolynomialNeuralNetwork(
-        descriptor=pip_a2b_2,
-        hidden_layers=[16, 32],
-        key=key,
-        # activation="isru",
-    )
-
-    print(model)
-
-    # fake data
-    p_example = pip_a2b_2(water_xyz)[jnp.newaxis, :]  # (1, num_pips)
-    V_example = jnp.array([0.0])
-
-    model = model.update_scaler(p_example, V_example)
-
-    print(model)
-
-    energy, force = model.get_energy_and_forces(water_xyz)
-
-    print(f"Energy (eV): {energy.item():.8f}")
-    print("Force (eV/A): ")
-    print(force)
-
-    # batch
-    batch_xyz = jnp.repeat(water_xyz[jnp.newaxis, :], 5, axis=0)
-    batch_e, batch_f = jax.vmap(model.get_energy_and_forces)(batch_xyz)
-
-    print(f"Batch Energy Shape: {batch_e.shape}")
-    print(f"Batch Force Shape:  {batch_f.shape}")
+        return self._get_energy_forces_and_hessian(xyz)[2]

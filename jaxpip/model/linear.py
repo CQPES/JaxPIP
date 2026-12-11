@@ -28,8 +28,6 @@ class PolynomialLinearModel(eqx.Module):
         coeffs: Optional[jax.Array] = None,
     ) -> None:
         self.descriptor = descriptor
-
-        # inherit descriptor's dtype
         self.dtype = descriptor.dtype
         _dtype = descriptor.dtype
 
@@ -46,22 +44,12 @@ class PolynomialLinearModel(eqx.Module):
         new_coeffs: jax.Array,
     ) -> "PolynomialLinearModel":
         _new_coeffs = jnp.asarray(new_coeffs, dtype=self.dtype)
-
         return eqx.tree_at(lambda model: model.coeffs, self, _new_coeffs)
 
     def save(
         self,
         model_file: str = "jaxpip_linear.eqx",
     ) -> str:
-        """Save Polynomial Linear Model to path.
-
-        Arguments:
-            model_file (str): Path to directory to store model.
-                Defaults to "jaxpip_linear.eqx".
-
-        Returns:
-            model_file (str): Absolute path to saved model.
-        """
         model_file = os.path.abspath(model_file)
 
         hyperparams = {
@@ -82,15 +70,6 @@ class PolynomialLinearModel(eqx.Module):
         basis_file: str,
         model_file: str,
     ) -> "PolynomialLinearModel":
-        """Initialize Polynomial Linear Model from file.
-
-        Arguments:
-            basis_file (str): Path to basis file (json or json.gz)
-            model_file (str): Path to saved model (eqx).
-
-        Returns:
-            Polynomial Linear Model
-        """
         basis_file = os.path.abspath(basis_file)
         model_file = os.path.abspath(model_file)
 
@@ -104,10 +83,7 @@ class PolynomialLinearModel(eqx.Module):
                 dtype=jnp.dtype(hyperparams.get("dtype", "float64")),
             )
 
-            skeleton = cls(
-                descriptor=descriptor,
-            )
-
+            skeleton = cls(descriptor=descriptor)
             model = eqx.tree_deserialise_leaves(f, skeleton)
 
         return model
@@ -116,86 +92,36 @@ class PolynomialLinearModel(eqx.Module):
         self,
         xyz: jax.Array,
     ) -> jax.Array:
-        """Get potential energy of given xyz coordinates.
-
-        Arguments:
-            xyz (jax.Array): Cartesian coordinates with shape (N_atom, 3).
-
-        Returns:
-            V (jax.Array): Potential energy.
-        """
-        p = self.descriptor(xyz)
-        V = jnp.dot(self.coeffs, p)
-
-        return V
+        return self.descriptor._plan.linear_energy(xyz, self.coeffs)
 
     def get_energy_and_forces(
         self,
         xyz: jax.Array,
     ) -> Tuple[jax.Array, jax.Array]:
-        """Get potential energy and forces of given xyz coordinates.
+        return self.descriptor._plan.linear_energy_and_forces(xyz, self.coeffs)
 
-        Arguments:
-            xyz (jax.Array): Cartesian coordinates with shape (N_atom, 3).
-
-        Returns:
-            V (jax.Array): Potential energy.
-            f (jax.Array): Cartesian forces with shape (N_atom, 3).
-        """
-        V, g = jax.value_and_grad(self.get_energy)(xyz)
-
-        # handle (possible) net force problems
-        f = -(g - jnp.mean(g, axis=0))
-
-        return V, f
+    def _get_energy_forces_and_hessian(
+        self,
+        xyz: jax.Array,
+    ) -> Tuple[jax.Array, jax.Array, jax.Array]:
+        plan = self.descriptor._plan
+        if plan._should_use_gpu_1wave(1, xyz.dtype):
+            E_T = (
+                plan._gpu_1wave_E_T.astype(xyz.dtype)
+                if plan._gpu_1wave_E_T.dtype != xyz.dtype
+                else plan._gpu_1wave_E_T
+            )
+            c_flat = self.coeffs.astype(xyz.dtype)[plan._gpu_1wave_seg]
+            return plan.energy_forces_and_hessian_from_u_1wave(
+                xyz, lambda uv: jnp.dot(jnp.exp(uv @ E_T), c_flat)
+            )
+        prep = plan.prepare_readout_weights(self.coeffs)
+        return plan.energy_forces_and_hessian_from_y(
+            xyz, lambda yv: plan.readout_from_y_prepared(yv, prep, pure_lax=True)
+        )
 
     def get_hessian(
         self,
         xyz: jax.Array,
     ) -> jax.Array:
-        """Get hessian matrix of given xyz coordinates.
-
-        Arguments:
-            xyz (jax.Array): Cartesian coordinates with shape (N_atom, 3).
-
-        Returns:
-            hess (jax.Array): Hessian matrix with shape (3 * N_atom, 3 * N_atom).
-        """
-        return jax.hessian(self.get_energy)(xyz).reshape(
-            (3 * xyz.shape[0],) * 2
-        )
-
-
-if __name__ == "__main__":
-    water_xyz = jnp.array(
-        [
-            [+0.00000000, +0.78383672, +0.44340501],  # H
-            [+0.00000000, -0.78383672, +0.44340501],  # H
-            [+0.00000000, +0.00000000, -0.11085125],  # O
-        ]
-    )
-
-    print(f"HHO xyz = {water_xyz}")
-
-    basis_set = [
-        [[0, 0, 0]],
-        [[0, 0, 1], [0, 1, 0]],  # r(HO) + r(HO)
-        [[1, 0, 0]],  # r(HH)
-        [[0, 1, 1]],  # r(HO) * r(HO)
-        [[1, 0, 1], [1, 1, 0]],  # r(HH) * r(HO) + r(HH) * r(HO)
-        [[0, 0, 2], [0, 2, 0]],  # r(HO)^2 + r(HO)^2
-        [[2, 0, 0]],  # r(HH)^2
-    ]
-
-    pip_a2b_2 = PolynomialDescriptor(
-        basis_set=basis_set,
-        alpha=1.0,
-        dtype=jnp.float64,
-    )
-
-    model = PolynomialLinearModel(
-        descriptor=pip_a2b_2,
-    )
-
-    print(model)
-    print(model.coeffs)
+        return self._get_energy_forces_and_hessian(xyz)[2]

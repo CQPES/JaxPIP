@@ -50,6 +50,21 @@ def has_ad_tracer(*arrays: Any) -> bool:
     return False
 
 
+def has_jvp_tracer(*arrays: Any) -> bool:
+    """Return True if any array (or nested BatchTracer payload) carries a JVPTracer."""
+    for a in arrays:
+        cur = a
+        for _ in range(6):
+            tname = type(cur).__name__
+            if tname == "JVPTracer":
+                return True
+            if tname == "BatchTracer" and hasattr(cur, "val"):
+                cur = cur.val
+            else:
+                break
+    return False
+
+
 def _select_pivots_sparse(
     M: np.ndarray,
     col_priority: np.ndarray,
@@ -1277,10 +1292,10 @@ class CompiledBasisPlan:
     # ------------------------------------------------------------------
     def _eval_core(self, y: jax.Array, pure_lax: bool = False):
         use_pure = pure_lax or is_export_or_symbolic_tracing(y)
-        # Also fall back to pure-LAX JVP-capable evaluator if forward-mode JVPTracer is passed
-        if not use_pure and self.chosen_irred_backend != "xla":
-            if has_ad_tracer(y) and type(y).__name__ == "JVPTracer":
-                use_pure = True
+        # Also fall back to pure-LAX JVP-capable evaluator if a forward-mode
+        # JVPTracer is present (including inside BatchTracer for jacfwd(vmap)).
+        if not use_pure and self.chosen_irred_backend != "xla" and has_jvp_tracer(y):
+            use_pure = True
 
         irred_fn = self.eval_irred_pure_fn if use_pure else self.eval_irred_fn
         p_irr_all = irred_fn(y) if self.has_irred_higher else None

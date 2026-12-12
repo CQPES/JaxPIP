@@ -30,6 +30,12 @@ class PolynomialDescriptor:
             dtype (Any): Floating point precision (jnp.float64 or jnp.float32).
                 Defaults to jnp.float64.
         """
+        if not jnp.issubdtype(jnp.dtype(dtype), jnp.floating):
+            raise ValueError(
+                f"PolynomialDescriptor dtype must be a floating-point type "
+                f"(e.g. jnp.float64 or jnp.float32), got {dtype!r}"
+            )
+
         if dtype == jnp.float64 and not jax.config.read("jax_enable_x64"):
             warnings.warn(
                 "PolynomialDescriptor is initialized with float64, "

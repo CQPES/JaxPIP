@@ -7,7 +7,10 @@ import pytest
 
 from jaxpip.basis.msa import generate
 from jaxpip.descriptor import PolynomialDescriptor
-from jaxpip.descriptor._plan import build_cpu_chunked_scan_irred
+from jaxpip.descriptor._plan import (
+    build_cpu_chunked_scan_irred,
+    build_pure_lax_chunked_irred,
+)
 from jaxpip.interface import JaxPIPCalculator
 from jaxpip.model import PolynomialLinearModel, PolynomialNeuralNetwork
 
@@ -188,3 +191,34 @@ def test_jax2onnx_export_and_ort_parity():
         out_ort = sess.run(["out"], {"xyz": xb_f32})[0]
         out_jax = np.asarray(fn(jnp.asarray(xb_f32, dtype=jnp.float64)), dtype=np.float32)
         np.testing.assert_allclose(out_ort, out_jax, rtol=1e-4, atol=1e-4)
+
+
+def test_descriptor_rejects_non_floating_dtype():
+    """Integer/unsigned dtypes (e.g. uint8) must raise rather than corrupting S_inc."""
+    for bad_dtype in (np.uint8, jnp.int32):
+        with pytest.raises(ValueError, match="floating-point"):
+            PolynomialDescriptor(WATER_BASIS, alpha=1.0, dtype=bad_dtype)
+
+
+def test_jacfwd_over_vmap_on_custom_vjp_backend():
+    """jacfwd(vmap(desc)) puts JVPTracer inside BatchTracer; non-xla backends must route to pure_lax."""
+    basis = generate((2, 1), 3)
+    desc = PolynomialDescriptor(basis, alpha=1.0, dtype=jnp.float64)
+    plan = desc._plan
+    # Force the custom_vjp cpu_scan backend to exercise nested BatchTracer(JVPTracer) unwrapping
+    high_orbs = [orb for orb in basis if sum(orb[0]) >= 2]
+    exps = np.asarray([m for orb in high_orbs for m in orb], dtype=np.uint8)
+    lens = np.asarray([len(orb) for orb in high_orbs], dtype=np.int32)
+    plan.chosen_irred_backend = "cpu_scan"
+    plan.eval_irred_fn = build_cpu_chunked_scan_irred(
+        exps, lens, max_deg=3, dtype=jnp.float64, chunk_m=8
+    )
+    plan.eval_irred_pure_fn = build_pure_lax_chunked_irred(
+        exps, lens, max_deg=3, dtype=jnp.float64, chunk_m=8
+    )
+
+    rng = np.random.default_rng(7)
+    xyz_b = jnp.asarray(rng.uniform(0.7, 2.2, (2, 3, 3)), dtype=jnp.float64)
+    j_fwd = np.asarray(jax.jacfwd(jax.vmap(desc))(xyz_b))
+    j_rev = np.asarray(jax.jacrev(jax.vmap(desc))(xyz_b))
+    np.testing.assert_allclose(j_fwd, j_rev, rtol=1e-12, atol=1e-12)

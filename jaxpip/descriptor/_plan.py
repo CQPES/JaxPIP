@@ -673,7 +673,9 @@ def build_cpu_chunked_scan_irred(
         chunk_m = m_total
     n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
     pad_m = n_chunks * chunk_m
-    use_sparse_bwd = (num_dist > 128) if sparse_bwd is None else bool(sparse_bwd)
+    use_sparse_bwd = (
+        (num_dist > 36 * max_deg) if sparse_bwd is None else bool(sparse_bwd)
+    )
 
     factors = _extract_factors_fast(exps_u8, max_deg)
     fac_pad = np.zeros((max_deg, pad_m), dtype=np.int32)
@@ -1344,10 +1346,12 @@ class CompiledBasisPlan:
         low_compression = self.m_irr_total >= (m // 2)
         if jnp.dtype(dt) == jnp.float32:
             if low_compression:
+                if batch_size < 32:
+                    return m <= 25_000
                 return batch_size <= 512 and batch_size * m <= 100_000_000
             return len(self.compiled_steps) > 0 and batch_size * m < 6_000_000
         if low_compression:
-            return batch_size * m < 1_000_000
+            return m <= 25_000 and batch_size * m < 1_000_000
         return len(self.compiled_steps) > 0 and batch_size * m < 1_000_000
 
     def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:

@@ -293,3 +293,20 @@ def test_gpu_1wave_row_major_u8_parity():
         )
     )
     np.testing.assert_allclose(h_1w, h_ref, rtol=1e-11, atol=1e-11)
+
+    # Guard against B=1 regression on large low-compression bases (M > 25k must stay on Pallas b1_kernel)
+    from types import SimpleNamespace
+
+    orig_info = plan.basis_info
+    orig_irr = plan.m_irr_total
+    try:
+        plan.basis_info = SimpleNamespace(num_flat_mono=200_000)
+        plan.m_irr_total = 199_000
+        assert plan._should_use_gpu_1wave(1, jnp.float64) is False
+        assert plan._should_use_gpu_1wave(1, jnp.float32) is False
+        assert plan._should_use_gpu_1wave(256, jnp.float64) is False
+        assert plan._should_use_gpu_1wave(256, jnp.float32) is True
+        assert plan._should_use_gpu_1wave(4096, jnp.float32) is False
+    finally:
+        plan.basis_info = orig_info
+        plan.m_irr_total = orig_irr

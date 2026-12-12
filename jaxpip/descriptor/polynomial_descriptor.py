@@ -6,7 +6,7 @@ from jax import numpy as jnp
 import numpy as np
 
 from jaxpip.basis import load_basis
-from jaxpip.descriptor._plan import CompiledBasisPlan
+from jaxpip.descriptor._plan import CompiledBasisPlan, _validate_flat_basis
 from jaxpip.descriptor.kernel import kernel_morse, kernel_reciprocal
 from jaxpip.types import InvariantBasis
 
@@ -135,7 +135,40 @@ class PolynomialDescriptor:
         alpha: float = 1.0,
         dtype: Any = jnp.float64,
     ) -> "PolynomialDescriptor":
-        """Initilize PolynomialDescriptor from basis set json."""
+        """Initilize PolynomialDescriptor from basis set json.
+
+        A ``.npz`` file holding a flat ``(B, s)`` basis (keys ``B`` / ``s``, or
+        ``basis_matrix`` / ``poly_seg_ids``) is loaded directly through
+        :meth:`from_flat`, skipping the nested-list flattening.  Every other
+        extension goes through the ``InvariantBasis`` JSON loader unchanged.
+        """
+        if basis_file.endswith(".npz"):
+            try:
+                with np.load(basis_file, allow_pickle=False) as z:
+                    keys = z.files
+                    b_key = "B" if "B" in keys else "basis_matrix"
+                    s_key = "s" if "s" in keys else "poly_seg_ids"
+                    if b_key not in keys or s_key not in keys:
+                        raise KeyError(
+                            "expected keys ('B', 's') or "
+                            f"('basis_matrix', 'poly_seg_ids'), got {keys}"
+                        )
+                    # Validate the (B, s) data here so that a malformed file is
+                    # reported as a failed load, exactly like a malformed JSON basis.
+                    basis_matrix, poly_seg_ids = _validate_flat_basis(z[b_key], z[s_key])
+            except Exception as e:
+                raise RuntimeError(f"Failed to load basis file: {e}") from e
+            # Built outside the try: bad alpha / decay_kernel / dtype arguments
+            # raise the same errors here as on the JSON path.
+            return cls.from_flat(
+                basis_matrix,
+                poly_seg_ids,
+                alpha=alpha,
+                decay_kernel=decay_kernel,
+                dtype=dtype,
+                _prevalidated=True,
+            )
+
         try:
             basis_set = load_basis(basis_file)
         except Exception as e:
@@ -147,3 +180,67 @@ class PolynomialDescriptor:
             decay_kernel=decay_kernel,
             dtype=dtype,
         )
+
+    @classmethod
+    def from_flat(
+        cls,
+        basis_matrix: Any,
+        poly_seg_ids: Any,
+        decay_kernel: Literal["morse", "reciprocal"] = "morse",
+        alpha: float = 1.0,
+        dtype: Any = jnp.float64,
+        *,
+        _prevalidated: bool = False,
+    ) -> "PolynomialDescriptor":
+        """Initialize PolynomialDescriptor from a flat ``(B, s)`` basis.
+
+        The exponent matrix and the segment ids are consumed as they are, so
+        the nested ``InvariantBasis`` list (and its Python-level flattening)
+        is never built.  A malformed ``(B, s)`` raises ``ValueError``; invalid
+        ``dtype`` / ``decay_kernel`` arguments raise as in the constructor.
+
+        Arguments:
+            basis_matrix (Any): ``(M, D)`` integer exponent matrix with values
+                in ``[0, 255]`` and ``D = N * (N - 1) / 2``.
+            poly_seg_ids (Any): ``(M,)`` non-decreasing integer segment ids
+                covering ``0 .. P - 1`` contiguously.
+            decay_kernel, alpha, dtype: same as the constructor.
+        """
+        if not jnp.issubdtype(jnp.dtype(dtype), jnp.floating):
+            raise ValueError(
+                f"PolynomialDescriptor dtype must be a floating-point type "
+                f"(e.g. jnp.float64 or jnp.float32), got {dtype!r}"
+            )
+        if dtype == jnp.float64 and not jax.config.read("jax_enable_x64"):
+            warnings.warn(
+                "PolynomialDescriptor is initialized with float64, "
+                "but JAX x64 is not enabled. "
+                "Please call `jax.config.update('jax_enable_x64', True)` "
+                "at the beginning of your script.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if decay_kernel not in ("morse", "reciprocal"):
+            raise KeyError(f"Unsupported decay_kernel: {decay_kernel!r}")
+
+        self = cls.__new__(cls)
+        self.dtype = dtype
+        self.alpha = alpha
+        self.decay_kernel = decay_kernel
+
+        self._plan = CompiledBasisPlan.from_flat(
+            basis_matrix,
+            poly_seg_ids,
+            alpha=alpha,
+            decay_kernel=decay_kernel,
+            dtype=dtype,
+            _prevalidated=_prevalidated,
+        )
+        self.basis_info = self._plan.basis_info
+        self._idx_i = self._plan.idx_i
+        self._idx_j = self._plan.idx_j
+        self._poly_seg_ids_are_sorted = True
+
+        self._basis_matrix_cache: Optional[jax.Array] = None
+        self._poly_seg_ids_cache: Optional[jax.Array] = None
+        return self

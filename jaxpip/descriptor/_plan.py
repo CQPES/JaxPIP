@@ -839,6 +839,82 @@ def build_cpu_chunked_scan_irred(
     return call_any
 
 
+def _validate_flat_basis(
+    basis_matrix: Any, poly_seg_ids: Any
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Validate a flat ``(B, s)`` basis and return it as ``(uint8, int32)`` arrays.
+
+    ``basis_matrix`` must be a 2-D integer array with values in ``[0, 255]``
+    and ``D = N * (N - 1) / 2`` columns (one per internuclear pair).  ``poly_seg_ids``
+    must be a 1-D integer array of the same length as ``basis_matrix`` has rows,
+    non-decreasing, and covering ``0 .. P - 1`` contiguously, so that the rows of
+    every polynomial are one contiguous block.  Violations raise ``ValueError``.
+    """
+    B = np.asarray(basis_matrix)
+    seg = np.asarray(poly_seg_ids)
+    if B.ndim != 2:
+        raise ValueError(
+            f"basis_matrix must be 2-D (M, D), got shape {B.shape}"
+        )
+    if B.shape[0] < 1:
+        raise ValueError("basis_matrix must have at least 1 row")
+    if not np.issubdtype(B.dtype, np.integer):
+        raise ValueError(
+            f"basis_matrix must be an integer array, got dtype {B.dtype}"
+        )
+    if B.size and (int(B.min()) < 0 or int(B.max()) > 255):
+        raise ValueError(
+            f"basis_matrix values must lie in [0, 255], got "
+            f"[{int(B.min())}, {int(B.max())}]"
+        )
+    num_dist = int(B.shape[1])
+    # D = N (N - 1) / 2  <=>  8 D + 1 = (2 N - 1)^2 must be a perfect square (N >= 2)
+    root = math.isqrt(8 * num_dist + 1)
+    if num_dist < 1 or root * root != 8 * num_dist + 1:
+        raise ValueError(
+            f"basis_matrix must have D = N * (N - 1) / 2 columns "
+            f"(one per internuclear pair), got D = {num_dist}"
+        )
+    if seg.ndim != 1:
+        raise ValueError(
+            f"poly_seg_ids must be 1-D (M,), got shape {seg.shape}"
+        )
+    if not np.issubdtype(seg.dtype, np.integer):
+        raise ValueError(
+            f"poly_seg_ids must be an integer array, got dtype {seg.dtype}"
+        )
+    if seg.shape[0] != B.shape[0]:
+        raise ValueError(
+            f"poly_seg_ids has length {seg.shape[0]} but basis_matrix has "
+            f"{B.shape[0]} rows"
+        )
+    if seg.size and (int(seg.min()) < 0 or np.any(np.diff(seg) < 0)):
+        bad = "must be non-decreasing" if int(seg.min()) >= 0 else "must be >= 0"
+        raise ValueError(f"poly_seg_ids {bad}, got {seg[:8].tolist()}...")
+    # contiguous coverage of 0 .. P - 1: every id in range appears
+    present = np.zeros(int(seg.max()) + 1, dtype=bool) if seg.size else np.zeros(0, dtype=bool)
+    if seg.size:
+        present[seg] = True
+    if not bool(present.all()):
+        missing = int(np.flatnonzero(~present)[0])
+        raise ValueError(
+            f"poly_seg_ids must cover 0 .. P - 1 contiguously; segment {missing} is empty"
+        )
+    return B.astype(np.uint8, copy=False), seg.astype(np.int32, copy=False)
+
+
+def _hash_u8_matvec(
+    mat_u8: np.ndarray, hv: np.ndarray, chunk_rows: int = 16384
+) -> np.ndarray:
+    """Compute ``mat_u8.astype(np.int64) @ hv`` in bounded-memory chunks."""
+    n = int(mat_u8.shape[0])
+    out = np.empty(n, dtype=np.int64)
+    for a in range(0, n, chunk_rows):
+        b = min(a + chunk_rows, n)
+        out[a:b] = mat_u8[a:b].astype(np.int64) @ hv
+    return out
+
+
 class CompiledBasisPlan:
     """Algebraic Invariant-Ring + Adaptive Pallas/XLA/SIMD-Scan Execution Engine."""
 
@@ -850,26 +926,82 @@ class CompiledBasisPlan:
         dtype: Any = jnp.float64,
         min_saved_monos: int = 256,
     ) -> None:
-        self.alpha = float(alpha)
-        self.inv_neg_alpha = -1.0 / float(alpha)
-        self.ln_alpha = math.log(float(alpha)) if float(alpha) > 0.0 else float("nan")
-        self.decay_kernel = decay_kernel
-        self.dtype = dtype
-
+        # Fast C-level flattening into compact uint8!
         raw_num_poly = len(basis_set)
         num_dist = len(basis_set[0][0])
-        num_atoms = int((1 + (1 + 8 * num_dist) ** 0.5) / 2)
-        self.raw_num_poly = raw_num_poly
-        self.num_dist = num_dist
-        self.num_atoms = num_atoms
-
-        # Fast C-level flattening into compact uint8!
         raw_orbit_len = np.fromiter(
             (len(orb) for orb in basis_set), dtype=np.int32, count=raw_num_poly
         )
         raw_flat_u8 = np.asarray(
             list(itertools.chain.from_iterable(basis_set)), dtype=np.uint8
         )
+        self._init_from_flat(
+            raw_flat_u8, raw_orbit_len, alpha, decay_kernel, dtype, min_saved_monos
+        )
+
+    @classmethod
+    def from_flat(
+        cls,
+        basis_matrix: Any,
+        poly_seg_ids: Any,
+        alpha: float = 1.0,
+        decay_kernel: str = "morse",
+        dtype: Any = jnp.float64,
+        min_saved_monos: int = 256,
+        *,
+        _prevalidated: bool = False,
+    ) -> "CompiledBasisPlan":
+        """Build a plan from a flat ``(B, s)`` basis, skipping the nested-list flattening.
+
+        Arguments:
+            basis_matrix: ``(M, D)`` integer exponent matrix ``B`` with values in
+                ``[0, 255]`` and ``D = N * (N - 1) / 2``.
+            poly_seg_ids: ``(M,)`` non-decreasing integer segment ids ``s`` covering
+                ``0 .. P - 1`` contiguously (rows of polynomial ``p`` are contiguous).
+            alpha, decay_kernel, dtype, min_saved_monos: same as ``__init__``.
+        """
+        if _prevalidated:
+            B, seg = basis_matrix, poly_seg_ids
+        else:
+            B, seg = _validate_flat_basis(basis_matrix, poly_seg_ids)
+        # s is validated non-decreasing and contiguous over 0 .. P - 1, so the
+        # segment counts ARE the orbit lengths (rows of polynomial p are contiguous).
+        orbit_len = (
+            np.bincount(seg, minlength=int(seg.max()) + 1).astype(np.int32)
+            if seg.size
+            else np.zeros(0, dtype=np.int32)
+        )
+        plan = cls.__new__(cls)
+        plan._init_from_flat(B, orbit_len, alpha, decay_kernel, dtype, min_saved_monos)
+        return plan
+
+    def _init_from_flat(
+        self,
+        raw_flat_u8: np.ndarray,
+        raw_orbit_len: np.ndarray,
+        alpha: float,
+        decay_kernel: str,
+        dtype: Any,
+        min_saved_monos: int,
+    ) -> None:
+        """Shared initialisation from ``(raw_flat_u8, raw_orbit_len)``.
+
+        ``raw_flat_u8`` is ``(M, D)`` uint8 and ``raw_orbit_len`` ``(P,)`` int32
+        with ``raw_orbit_len.sum() == M``; both must already be validated.
+        """
+        self.alpha = float(alpha)
+        self.inv_neg_alpha = -1.0 / float(alpha)
+        self.ln_alpha = math.log(float(alpha)) if float(alpha) > 0.0 else float("nan")
+        self.decay_kernel = decay_kernel
+        self.dtype = dtype
+
+        raw_num_poly = int(raw_orbit_len.shape[0])
+        num_dist = int(raw_flat_u8.shape[1])
+        num_atoms = int((1 + (1 + 8 * num_dist) ** 0.5) / 2)
+        self.raw_num_poly = raw_num_poly
+        self.num_dist = num_dist
+        self.num_atoms = num_atoms
+
         num_flat_mono = int(raw_flat_u8.shape[0])
         raw_mono_degs = raw_flat_u8.sum(axis=1, dtype=np.int32)
         max_deg = int(raw_mono_degs.max()) if raw_mono_degs.size else 0
@@ -908,6 +1040,21 @@ class CompiledBasisPlan:
             self._gpu_1wave_E_u8 = None
             self._gpu_1wave_seg = None
 
+        # Tiny FP64 bases (M <= 20_000, <= 10 MB in float64): keep the exponent
+        # matrix already cast to float64 so B = 1 evaluation skips the runtime
+        # uint8 -> float64 conversion kernel.  (In FP32 we intentionally keep
+        # uint8 on-the-fly cast so default matmul precision on Tensor Core GPUs
+        # does not silently downgrade integer exponents to 10-bit TF32.)
+        self._gpu_1wave_E_dtype = (
+            jnp.asarray(raw_flat_u8, dtype=dtype)
+            if (
+                self._gpu_1wave_E_u8 is not None
+                and 0 < num_flat_mono <= 20_000
+                and jnp.dtype(dtype) == jnp.float64
+            )
+            else None
+        )
+
         raw_offsets = np.zeros(raw_num_poly + 1, dtype=np.int32)
         np.cumsum(raw_orbit_len, out=raw_offsets[1:])
 
@@ -920,7 +1067,7 @@ class CompiledBasisPlan:
             dtype=np.int64,
         )
         raw_hashes = (
-            raw_flat_u8.astype(np.int64) @ h_vec
+            _hash_u8_matvec(raw_flat_u8, h_vec)
             if num_dist > 0
             else np.zeros(num_flat_mono, dtype=np.int64)
         )
@@ -1006,7 +1153,7 @@ class CompiledBasisPlan:
                         size=num_dist,
                         dtype=np.int64,
                     )
-                    flat_hashes = flat_u8.astype(np.int64) @ hv
+                    flat_hashes = _hash_u8_matvec(flat_u8, hv)
                 order_h = np.argsort(flat_hashes)
                 sorted_h = flat_hashes[order_h]
                 if flat_hashes.size <= 1 or bool(np.all(np.diff(sorted_h) != 0)):
@@ -1202,6 +1349,8 @@ class CompiledBasisPlan:
         self.has_irred_higher = len(irred_higher) > 0
         self.m_irr_total = 0
         self.n_irr_orbits = len(irred_higher)
+        self._eval_irred_pure_fn_cache: Optional[Callable[[jax.Array], jax.Array]] = None
+        self._irr_pure_build_args: Optional[Tuple[np.ndarray, np.ndarray, int]] = None
         if self.has_irred_higher:
             irr_orb_lens = np.array(
                 [orbit_len[k] for k in irred_higher], dtype=np.int32
@@ -1218,15 +1367,8 @@ class CompiledBasisPlan:
                 self.eval_irred_fn = PallasOrbitEvaluator(
                     irr_exps_u8, irr_orb_lens, max_irr_deg, num_dist, dtype
                 )
-                self.eval_irred_pure_fn = (
-                    build_xla_scatter_free_irred(
-                        irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
-                    )
-                    if self.m_irr_total <= 8192
-                    else build_pure_lax_chunked_irred(
-                        irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
-                    )
-                )
+                # Defer pure-LAX fallback construction until Hessian/jacfwd/ONNX actually requests it
+                self._irr_pure_build_args = (irr_exps_u8, irr_orb_lens, max_irr_deg)
             elif self.m_irr_total > 8192 or (
                 self.m_irr_total * self.n_irr_orbits > 200_000
             ):
@@ -1234,19 +1376,17 @@ class CompiledBasisPlan:
                 self.eval_irred_fn = build_cpu_chunked_scan_irred(
                     irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
                 )
-                self.eval_irred_pure_fn = build_pure_lax_chunked_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
-                )
+                # Defer pure-LAX fallback construction until Hessian/jacfwd/ONNX actually requests it
+                self._irr_pure_build_args = (irr_exps_u8, irr_orb_lens, max_irr_deg)
             else:
                 self.chosen_irred_backend = "xla"
                 self.eval_irred_fn = build_xla_scatter_free_irred(
                     irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
                 )
-                self.eval_irred_pure_fn = self.eval_irred_fn
+                self._eval_irred_pure_fn_cache = self.eval_irred_fn
         else:
             self.chosen_irred_backend = "none"
             self.eval_irred_fn = None
-            self.eval_irred_pure_fn = None
 
         k_to_irr_slot = {k: slot for slot, k in enumerate(irred_higher)}
 
@@ -1332,11 +1472,45 @@ class CompiledBasisPlan:
         return jnp.asarray(self.ln_alpha, dtype=r.dtype) - jnp.log(r)
 
     @property
+    def eval_irred_pure_fn(self) -> Optional[Callable[[jax.Array], jax.Array]]:
+        """Lazily built pure-LAX irreducible evaluator for Hessian / jacfwd / ONNX export."""
+        if self._eval_irred_pure_fn_cache is None and self._irr_pure_build_args is not None:
+            irr_exps_u8, irr_orb_lens, max_irr_deg = self._irr_pure_build_args
+            if self.chosen_irred_backend == "pallas" and self.m_irr_total <= 8192:
+                self._eval_irred_pure_fn_cache = build_xla_scatter_free_irred(
+                    irr_exps_u8, irr_orb_lens, max_irr_deg, self.dtype
+                )
+            else:
+                self._eval_irred_pure_fn_cache = build_pure_lax_chunked_irred(
+                    irr_exps_u8, irr_orb_lens, max_irr_deg, self.dtype
+                )
+        return self._eval_irred_pure_fn_cache
+
+    @eval_irred_pure_fn.setter
+    def eval_irred_pure_fn(self, fn: Optional[Callable[[jax.Array], jax.Array]]) -> None:
+        self._eval_irred_pure_fn_cache = fn
+        if fn is not None:
+            self._irr_pure_build_args = None
+
+    @property
     def _gpu_1wave_E_T(self) -> Optional[jax.Array]:
         """Backward-compatible transposed view (or None when 1-wave is disabled)."""
         if self._gpu_1wave_E_u8 is None:
             return None
         return self._gpu_1wave_E_u8.T
+
+    def _get_gpu_1wave_E(self, dt: Any) -> jax.Array:
+        """Exponent matrix of the GPU 1-wave path in floating dtype ``dt``.
+
+        Tiny bases keep a pre-cast copy in the plan's own dtype, which is
+        returned as is (no runtime ``uint8 -> float`` conversion).  Every
+        other case -- larger bases, or a ``dt`` different from the plan dtype
+        -- casts the uint8 matrix on demand.  The result is identical either way.
+        """
+        cached = self._gpu_1wave_E_dtype
+        if cached is not None and cached.dtype == jnp.dtype(dt):
+            return cached
+        return self._gpu_1wave_E_u8.astype(dt)
 
     def _should_use_gpu_1wave(self, batch_size: int, dt: Any) -> bool:
         """Return True when single-wave 1-pass evaluation beats multi-kernel/Pallas launch on GPU."""
@@ -1521,7 +1695,7 @@ class CompiledBasisPlan:
     # GPU Single-Wave 1-Pass + Adaptive Batching for Linear & PIP-NN
     # ------------------------------------------------------------------
     def _eval_p_from_u_1wave(self, u: jax.Array) -> jax.Array:
-        E = self._gpu_1wave_E_u8.astype(u.dtype)
+        E = self._get_gpu_1wave_E(u.dtype)
         if u.ndim == 1:
             flat_m = jnp.exp(E @ u)
             return jax.ops.segment_sum(
@@ -1559,7 +1733,7 @@ class CompiledBasisPlan:
         @custom_batching.custom_vmap
         def _lin_ef_1d(x1: jax.Array) -> Tuple[jax.Array, jax.Array]:
             if self._should_use_gpu_1wave(1, x1.dtype):
-                E = self._gpu_1wave_E_u8.astype(x1.dtype)
+                E = self._get_gpu_1wave_E(x1.dtype)
                 c_flat = coeffs.astype(x1.dtype)[self._gpu_1wave_seg]
                 return self._energy_and_forces_from_u(
                     x1, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
@@ -1577,7 +1751,7 @@ class CompiledBasisPlan:
             if isinstance(axis_size, int) and self._should_use_gpu_1wave(
                 axis_size, xb.dtype
             ):
-                E = self._gpu_1wave_E_u8.astype(xb.dtype)
+                E = self._get_gpu_1wave_E(xb.dtype)
                 c_flat = coeffs.astype(xb.dtype)[self._gpu_1wave_seg]
                 fn1 = lambda x1: self._energy_and_forces_from_u(
                     x1, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)

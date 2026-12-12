@@ -606,3 +606,435 @@ def test_gpu_1wave_dtype_cache_end_to_end_parity():
             got = flatten(run())
             tol = 1e-12 if dt == jnp.float64 else 1e-5
             np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
+
+
+def _pair_tri(n_atoms):
+    iu, ju = np.triu_indices(n_atoms, k=1)
+    tri = np.full((n_atoms, n_atoms), -1, dtype=np.int32)
+    tri[iu, ju] = np.arange(iu.size, dtype=np.int32)
+    tri[ju, iu] = tri[iu, ju]
+    return tri, iu, ju
+
+
+def _group_col_perms(n_atoms, atom_perms):
+    tri, iu, ju = _pair_tri(n_atoms)
+    perms = np.asarray(atom_perms, dtype=np.int32)
+    return tri[perms[:, iu], perms[:, ju]]
+
+
+def _block_group_flat(block_sizes, seeds):
+    """Build exact (B, s) orbits under S_{m0} x S_{m1} x ... in milliseconds."""
+    import itertools
+
+    n_atoms = int(sum(block_sizes))
+    tri, _, _ = _pair_tri(n_atoms)
+    num_dist = n_atoms * (n_atoms - 1) // 2
+
+    block_perms = []
+    offset = 0
+    for m in block_sizes:
+        block_perms.append(list(itertools.permutations(range(offset, offset + m))))
+        offset += m
+    atom_perms = [
+        [a for part in parts for a in part]
+        for parts in itertools.product(*block_perms)
+    ]
+    col_perms = _group_col_perms(n_atoms, atom_perms)
+
+    rows = []
+    segs = []
+    for orb_id, edge_map in enumerate(seeds):
+        e0 = np.zeros(num_dist, dtype=np.uint8)
+        for (u, v), p in edge_map.items():
+            e0[tri[u, v]] = p
+        orb = np.unique(e0[col_perms], axis=0)
+        rows.append(orb)
+        segs.append(np.full(orb.shape[0], orb_id, dtype=np.int32))
+    return np.vstack(rows), np.concatenate(segs)
+
+
+def _flat_eval_np(B, s, xyz, alpha=1.2, kernel="morse"):
+    """Reference flat monomial evaluator in float64 for (N, 3) or (B, N, 3)."""
+    xyz = np.asarray(xyz, dtype=np.float64)
+    batched = xyz.ndim == 3
+    if not batched:
+        xyz = xyz[None, :, :]
+    n_atoms = xyz.shape[1]
+    iu, ju = np.triu_indices(n_atoms, k=1)
+    diff = xyz[:, iu, :] - xyz[:, ju, :]
+    r = np.linalg.norm(diff, axis=-1)
+    if kernel == "morse":
+        y = np.exp(-r / alpha)
+    elif kernel == "reciprocal":
+        y = alpha / (r + 1e-12) if np.any(r == 0.0) else alpha / r
+    else:
+        raise ValueError(kernel)
+    logy = np.log(y)
+    B_f64 = B.astype(np.float64)
+    n_orbs = int(s.max()) + 1
+    out = np.empty((xyz.shape[0], n_orbs), dtype=np.float64)
+    for b in range(xyz.shape[0]):
+        mono = np.exp(B_f64 @ logy[b])
+        out[b] = np.bincount(s, weights=mono, minlength=n_orbs)
+    return out if batched else out[0]
+
+
+def _flat_eval_jax(B, s, xyz, alpha=1.2, kernel="morse"):
+    """Exact pure-JAX flat evaluator for AD / Hessian reference."""
+    n_atoms = xyz.shape[-2]
+    iu, ju = np.triu_indices(n_atoms, k=1)
+    diff = xyz[..., iu, :] - xyz[..., ju, :]
+    r = jnp.linalg.norm(diff, axis=-1)
+    y = jnp.exp(-r / alpha) if kernel == "morse" else jnp.asarray(alpha, dtype=xyz.dtype) / r
+    logy = jnp.log(y)
+    B_j = jnp.asarray(B, dtype=xyz.dtype)
+    s_j = jnp.asarray(s, dtype=jnp.int32)
+    n_orbs = int(s.max()) + 1
+    mono = jnp.exp(jnp.einsum("...d,md->...m", logy, B_j))
+    if mono.ndim == 1:
+        return jax.ops.segment_sum(mono, s_j, num_segments=n_orbs)
+    return jax.vmap(lambda m: jax.ops.segment_sum(m, s_j, num_segments=n_orbs))(mono)
+
+
+def _s5_s3_all_six_families_seeds():
+    """Constant + deg-1 + 15 irreducible seeds spanning all 6 star-chord families on (5, 3)."""
+    return [
+        {},
+        {(0, 1): 1},
+        {(0, 5): 1},
+        {(5, 6): 1},
+        # k2_e1 (same-block + cross-block)
+        {(0, 1): 2},
+        {(0, 5): 2},
+        {(0, 5): 3},
+        # k3_e2 (same-block + mixed + B1 hub)
+        {(0, 1): 1, (0, 2): 1},
+        {(0, 1): 2, (0, 5): 1},
+        {(5, 0): 1, (5, 1): 1},
+        # k3_e3 (same-block + mixed symmetric + mixed asymmetric)
+        {(0, 1): 1, (1, 2): 1, (0, 2): 1},
+        {(0, 1): 2, (1, 5): 1, (0, 5): 1},
+        {(0, 5): 1, (1, 5): 2, (0, 1): 1},
+        # k4_e3 (same-block + mixed)
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1},
+        {(0, 1): 1, (0, 2): 2, (0, 5): 1},
+        # k4_e4 (paw: same-block + mixed)
+        {(0, 1): 1, (1, 2): 1, (0, 2): 1, (0, 3): 1},
+        {(0, 1): 1, (1, 5): 1, (0, 5): 1, (0, 2): 1},
+        # k4_e5 (diamond: same-block + mixed)
+        {(0, 1): 1, (0, 2): 1, (1, 2): 1, (0, 3): 1, (1, 3): 1},
+        {(0, 5): 1, (0, 1): 1, (5, 1): 1, (0, 6): 1, (5, 6): 1},
+    ]
+
+
+@pytest.mark.parametrize("kernel", ["morse", "reciprocal"])
+def test_star_chord_all_six_families_and_exactness(kernel, monkeypatch):
+    """All 6 star-chord families compile with n_rem == 0 and match flat FP64/FP32 reference."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    B, s = _block_group_flat((5, 3), _s5_s3_all_six_families_seeds())
+    desc = PolynomialDescriptor.from_flat(
+        B, s, alpha=1.2, decay_kernel=kernel, dtype=jnp.float64
+    )
+    plan = desc._plan
+    assert plan.chosen_irred_backend == "star_chord"
+    assert plan.star_chord_plan is not None
+    assert plan.star_chord_plan.n_rem == 0
+    assert set(plan.star_chord_plan.family_counts) == {
+        "k2_e1",
+        "k3_e2",
+        "k3_e3",
+        "k4_e3",
+        "k4_e4",
+        "k4_e5",
+    }
+
+    rng = np.random.default_rng(101)
+    xyz_b = rng.uniform(0.8, 2.5, size=(4, 8, 3))
+    xyz_1 = xyz_b[0]
+
+    ref_1 = _flat_eval_np(B, s, xyz_1, alpha=1.2, kernel=kernel)
+    ref_b = _flat_eval_np(B, s, xyz_b, alpha=1.2, kernel=kernel)
+    got_1 = np.asarray(desc(jnp.asarray(xyz_1, dtype=jnp.float64)))
+    got_b = np.asarray(jax.vmap(desc)(jnp.asarray(xyz_b, dtype=jnp.float64)))
+    np.testing.assert_allclose(got_1, ref_1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_b, ref_b, rtol=1e-12, atol=1e-12)
+
+    desc_f32 = PolynomialDescriptor.from_flat(
+        B, s, alpha=1.2, decay_kernel=kernel, dtype=jnp.float32
+    )
+    assert desc_f32._plan.chosen_irred_backend == "star_chord"
+    got_f32 = desc_f32(jnp.asarray(xyz_1, dtype=jnp.float32))
+    assert got_f32.dtype == jnp.float32
+    np.testing.assert_allclose(np.asarray(got_f32), ref_1.astype(np.float32), rtol=1e-5, atol=1e-5)
+
+
+def test_star_chord_hybrid_k4_fallback(monkeypatch):
+    """Uncompiled K4 / 5-body orbits route to star_chord+<fallback> with exact E/F/H parity."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    seeds = _s5_s3_all_six_families_seeds() + [
+        # K4 tetrahedron (4 vertices, 6 edges, degrees (3,3,3,3))
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
+        # 5-body star (5 vertices, 4 edges, degrees (1,1,1,1,4))
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (0, 4): 1},
+    ]
+    B, s = _block_group_flat((5, 3), seeds)
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
+    plan = desc._plan
+    assert plan.chosen_irred_backend.startswith("star_chord+")
+    assert plan.star_chord_plan is not None
+    assert plan.star_chord_plan.n_rem >= 2
+
+    rng = np.random.default_rng(202)
+    xyz = jnp.asarray(rng.uniform(0.9, 2.6, size=(8, 3)), dtype=jnp.float64)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.6, size=(3, 8, 3)), dtype=jnp.float64)
+    np.testing.assert_allclose(
+        np.asarray(desc(xyz)),
+        _flat_eval_np(B, s, np.asarray(xyz), alpha=1.2),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    coeffs = jnp.asarray(rng.normal(0.0, 0.15, size=desc.feature_dim), dtype=jnp.float64)
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+
+    def lin_e_ref(x):
+        return jnp.dot(_flat_eval_jax(B, s, x, alpha=1.2), coeffs)
+
+    e_lin, f_lin = lin.get_energy_and_forces(xyz)
+    h_lin = lin.get_hessian(xyz)
+    e_ref, g_ref = jax.value_and_grad(lin_e_ref)(xyz)
+    h_ref = jax.hessian(lin_e_ref)(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_lin), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_lin), np.asarray(-g_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_lin), np.asarray(h_ref), rtol=1e-12, atol=1e-12)
+
+    nn = PolynomialNeuralNetwork(desc, [12, 8], key=jax.random.PRNGKey(7))
+    nn = nn.update_scaler(
+        jax.vmap(desc)(xyz_b), jnp.linspace(-0.5, 0.5, 3, dtype=jnp.float64)
+    )
+
+    def nn_e_ref(x):
+        feats = _flat_eval_jax(B, s, x, alpha=1.2)
+        scaled = nn.scaler.rescale_p(feats[1:])
+        return nn.scaler.unscale_V(nn.layers(scaled)[0])
+
+    e_nn, f_nn = nn.get_energy_and_forces(xyz)
+    h_nn = nn.get_hessian(xyz)
+    e_nn_ref, g_nn_ref = jax.value_and_grad(nn_e_ref)(xyz)
+    h_nn_ref = jax.hessian(nn_e_ref)(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_nn), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_nn), np.asarray(-g_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_nn), np.asarray(h_nn_ref), rtol=1e-12, atol=1e-12)
+
+
+def test_star_chord_partial_group_and_corrupted_orbit_rejection(monkeypatch):
+    """Partial-symmetry groups and corrupted/incomplete orbits yield zero false compilations."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+    from jaxpip.descriptor._star_chord import compile_star_chord_irred
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+
+    # 1. Partial group G_2 = {id, (0<->1)(2<->3)} on 4 atoms (CO+CO dimer swap).
+    tri4, _, _ = _pair_tri(4)
+    g2_col_perms = _group_col_perms(4, [[0, 1, 2, 3], [1, 0, 3, 2]])
+    g2_seeds = [
+        {},
+        {(0, 2): 1},
+        {(0, 3): 1},
+        {(0, 1): 1},
+        {(2, 3): 1},
+        {(0, 2): 2},
+        {(0, 3): 2},
+        {(0, 1): 1, (0, 2): 1},
+        {(0, 2): 1, (0, 3): 1, (2, 3): 1},
+    ]
+    rows, segs = [], []
+    for k, emap in enumerate(g2_seeds):
+        e0 = np.zeros(6, dtype=np.uint8)
+        for (u, v), p in emap.items():
+            e0[tri4[u, v]] = p
+        orb = np.unique(e0[g2_col_perms], axis=0)
+        rows.append(orb)
+        segs.append(np.full(orb.shape[0], k, dtype=np.int32))
+    B_g2 = np.vstack(rows)
+    s_g2 = np.concatenate(segs)
+    orb_lens_g2 = np.bincount(s_g2).astype(np.int32)
+    # Every length-2 irreducible orbit under G_2 must be rejected (cannot match S_block).
+    irr_mask = s_g2 >= 5
+    sc_g2 = compile_star_chord_irred(
+        B_g2, orb_lens_g2, B_g2[irr_mask], orb_lens_g2[5:], dtype=jnp.float64
+    )
+    assert sc_g2 is None
+
+    rng = np.random.default_rng(303)
+    xyz4 = rng.uniform(0.8, 2.2, size=(4, 3))
+    desc_g2 = PolynomialDescriptor.from_flat(B_g2, s_g2, alpha=1.2, dtype=jnp.float64)
+    np.testing.assert_allclose(
+        np.asarray(desc_g2(jnp.asarray(xyz4, dtype=jnp.float64))),
+        _flat_eval_np(B_g2, s_g2, xyz4, alpha=1.2),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # 2. Corrupted orbits on (5, 3): one missing a member (completeness check) and one
+    # with a mutated row preserving orbit length (mandatory FP64 identity check).
+    B_base, s_base = _block_group_flat((5, 3), _s5_s3_all_six_families_seeds())
+    n_orbs = int(s_base.max()) + 1
+    orbs = [B_base[s_base == k].copy() for k in range(n_orbs)]
+    # Drop 1 row from orbit 7 (k3_e2, len 30 -> 29).
+    orbs[7] = orbs[7][:-1]
+    # Mutate the last row of orbit 10 (k3_e3, len 10) while keeping orbit_len == 10.
+    orbs[10][-1] = 0
+    orbs[10][-1, 0] = 3
+    B_bad = np.vstack(orbs)
+    s_bad = np.concatenate([np.full(o.shape[0], k, dtype=np.int32) for k, o in enumerate(orbs)])
+
+    desc_bad = PolynomialDescriptor.from_flat(B_bad, s_bad, alpha=1.2, dtype=jnp.float64)
+    plan_bad = desc_bad._plan
+    # Both corrupted orbits must be rejected (either via hybrid fallback or full fallback).
+    if plan_bad.star_chord_plan is not None:
+        assert plan_bad.star_chord_plan.n_rem >= 2
+    xyz8 = rng.uniform(0.8, 2.5, size=(8, 3))
+    np.testing.assert_allclose(
+        np.asarray(desc_bad(jnp.asarray(xyz8, dtype=jnp.float64))),
+        _flat_eval_np(B_bad, s_bad, xyz8, alpha=1.2),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_star_chord_ad_hessian_jacfwd_and_onnx(monkeypatch):
+    """Star-chord backend supports Linear/NN E, F, Hessian, jacfwd(vmap), and dynamic-batch ONNX."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    B, s = _block_group_flat((5, 3), _s5_s3_all_six_families_seeds())
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
+    assert desc._plan.chosen_irred_backend == "star_chord"
+
+    rng = np.random.default_rng(404)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.4, size=(4, 8, 3)), dtype=jnp.float64)
+    xyz = xyz_b[0]
+
+    # Forward-mode AD over vmap vs reverse-mode AD.
+    jf = jax.jacfwd(jax.vmap(desc))(xyz_b)
+    jr = jax.vmap(jax.jacrev(desc))(xyz_b)
+    jf_diag = jnp.stack([jf[i, :, i] for i in range(4)], axis=0)
+    np.testing.assert_allclose(np.asarray(jf_diag), np.asarray(jr), rtol=1e-12, atol=1e-12)
+
+    # Linear & PIP-NN E, F, Hessian vs exact flat-basis reference.
+    coeffs = jnp.asarray(rng.normal(0.0, 0.2, size=desc.feature_dim), dtype=jnp.float64)
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+
+    def lin_e_ref(x):
+        return jnp.dot(_flat_eval_jax(B, s, x, alpha=1.2), coeffs)
+
+    e_lin = lin.get_energy(xyz)
+    e_lin2, f_lin = lin.get_energy_and_forces(xyz)
+    h_lin = lin.get_hessian(xyz)
+    e_ref, g_ref = jax.value_and_grad(lin_e_ref)(xyz)
+    h_ref = jax.hessian(lin_e_ref)(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_lin), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(e_lin2), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_lin), np.asarray(-g_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_lin), np.asarray(h_ref), rtol=1e-12, atol=1e-12)
+
+    nn = PolynomialNeuralNetwork(desc, [12, 8], key=jax.random.PRNGKey(13))
+    nn = nn.update_scaler(
+        jax.vmap(desc)(xyz_b), jnp.linspace(-1.0, 1.0, 4, dtype=jnp.float64)
+    )
+
+    def nn_e_ref(x):
+        feats = _flat_eval_jax(B, s, x, alpha=1.2)
+        scaled = nn.scaler.rescale_p(feats[1:])
+        return nn.scaler.unscale_V(nn.layers(scaled)[0])
+
+    e_nn = nn.get_energy(xyz)
+    e_nn2, f_nn = nn.get_energy_and_forces(xyz)
+    h_nn = nn.get_hessian(xyz)
+    e_nn_ref, g_nn_ref = jax.value_and_grad(nn_e_ref)(xyz)
+    h_nn_ref = jax.hessian(nn_e_ref)(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_nn), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(e_nn2), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_nn), np.asarray(-g_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_nn), np.asarray(h_nn_ref), rtol=1e-12, atol=1e-12)
+
+    # Dynamic-batch ONNX export parity when jax2onnx + onnxruntime are installed.
+    try:
+        import jax2onnx
+        import onnxruntime as ort
+    except ImportError:
+        return
+
+    desc_f32 = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float32)
+    assert desc_f32._plan.chosen_irred_backend == "star_chord"
+    fn = jax.vmap(desc_f32)
+    proto = jax2onnx.to_onnx(
+        fn, [("B", 8, 3)], input_names=["xyz"], output_names=["out"]
+    )
+    sess = ort.InferenceSession(proto.SerializeToString())
+    for batch in (1, 4):
+        xb_f32 = np.asarray(xyz_b[:batch], dtype=np.float32)
+        out_ort = sess.run(["out"], {"xyz": xb_f32})[0]
+        out_jax = np.asarray(fn(jnp.asarray(xb_f32, dtype=jnp.float32)))
+        np.testing.assert_allclose(out_ort, out_jax, rtol=1e-5, atol=1e-5)
+
+
+def test_gpu_adaptive_star_chord_batch_dispatch(monkeypatch):
+    """Default 20k threshold keeps tiny bases on scan/xla; GPU adaptive wrapper splits small vs large batches."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan, _build_gpu_adaptive_star_chord
+
+    B, s = _block_group_flat((5, 3), _s5_s3_all_six_families_seeds())
+    # Default threshold (20_000) keeps small (M < 20k) bases on flat scan/xla.
+    desc_default = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
+    assert desc_default._plan.chosen_irred_backend != "star_chord"
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    desc_sc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
+    sc_fn = desc_sc._plan.star_chord_plan.eval_fn
+
+    seen = {"fwd_batches": [], "bwd_batches": []}
+
+    class _MockSmallEval:
+        def eval_2d_fwd(self, y_2d):
+            seen["fwd_batches"].append(int(y_2d.shape[0]))
+            return sc_fn(y_2d)
+
+        def eval_2d_bwd(self, y_2d, gp_2d):
+            seen["bwd_batches"].append(int(y_2d.shape[0]))
+            _, vjp_fn = jax.vjp(sc_fn, y_2d)
+            return vjp_fn(gp_2d)[0]
+
+        def __call__(self, y):
+            seen["fwd_batches"].append(int(y.shape[0]))
+            return sc_fn(y)
+
+    adaptive = _build_gpu_adaptive_star_chord(sc_fn, _MockSmallEval(), min_sc_batch=8)
+    rng = np.random.default_rng(505)
+    y_all = jnp.asarray(rng.uniform(0.25, 0.9, size=(12, B.shape[1])), dtype=jnp.float64)
+    w = jnp.asarray(rng.normal(0.0, 0.2, size=desc_sc._plan.n_irr_orbits), dtype=jnp.float64)
+
+    # B = 1 and B = 4 (< 8) route through small_eval; B = 12 (>= 8) routes through sc_fn directly.
+    v1, g1 = jax.value_and_grad(lambda y: jnp.dot(adaptive(y), w))(y_all[0])
+    v4, g4 = jax.vmap(jax.value_and_grad(lambda y: jnp.dot(adaptive(y), w)))(y_all[:4])
+    assert 1 in seen["fwd_batches"] and 1 in seen["bwd_batches"]
+    assert 4 in seen["fwd_batches"] and 4 in seen["bwd_batches"]
+
+    v12, g12 = jax.vmap(jax.value_and_grad(lambda y: jnp.dot(adaptive(y), w)))(y_all)
+    assert 12 not in seen["fwd_batches"] and 12 not in seen["bwd_batches"]
+    p12_direct = adaptive(y_all)
+    assert 12 not in seen["fwd_batches"]
+    np.testing.assert_allclose(np.asarray(p12_direct), np.asarray(sc_fn(y_all)), rtol=1e-12, atol=1e-12)
+
+    v_ref, g_ref = jax.vmap(jax.value_and_grad(lambda y: jnp.dot(sc_fn(y), w)))(y_all)
+    np.testing.assert_allclose(np.asarray(v1), np.asarray(v_ref[0]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(g1), np.asarray(g_ref[0]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(v4), np.asarray(v_ref[:4]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(g4), np.asarray(g_ref[:4]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(v12), np.asarray(v_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(g12), np.asarray(g_ref), rtol=1e-12, atol=1e-12)
+

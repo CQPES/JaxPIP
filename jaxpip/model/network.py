@@ -302,9 +302,14 @@ class PolynomialNeuralNetwork(eqx.Module):
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)
+            use_sc_pure = (
+                isinstance(axis_size, int)
+                and plan.chosen_irred_backend == "star_chord"
+                and axis_size >= int(plan._GPU_STAR_CHORD_MIN_BATCH)
+            )
             pb = self._prepare_first_layer_readout(xb.dtype)
             fn_ring = lambda x1: plan.energy_and_forces(
-                x1, lambda yv: self._energy_from_y_ring(yv, pb)
+                x1, lambda yv: self._energy_from_y_ring(yv, pb, pure_lax=use_sc_pure)
             )
             v_b, f_b = jax.vmap(fn_ring)(xb)
             return (v_b, f_b), (True, True)

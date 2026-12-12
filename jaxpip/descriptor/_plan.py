@@ -11,6 +11,7 @@ from jax import custom_batching
 from jax import numpy as jnp
 import numpy as np
 
+from jaxpip.descriptor._star_chord import StarChordPlan, compile_star_chord_irred
 from jaxpip.types import BasisInfo, InvariantBasis
 
 try:
@@ -915,8 +916,67 @@ def _hash_u8_matvec(
     return out
 
 
+def _build_gpu_adaptive_star_chord(
+    sc_fn: Callable[[jax.Array], jax.Array],
+    small_eval: Any,
+    min_sc_batch: int = 64,
+) -> Callable[[jax.Array], jax.Array]:
+    """Use fused single-launch Pallas kernels for small batches (< min_sc_batch)
+    and O(N^3) Star-Chord contractions for medium/large batches on GPU."""
+
+    @custom_batching.custom_vmap
+    def fwd_vmap(y_1d: jax.Array) -> jax.Array:
+        return small_eval.eval_2d_fwd(y_1d[None, :])[0]
+
+    @fwd_vmap.def_vmap
+    def _fwd_vmap_rule(axis_size, in_batched, y_b):
+        (y_is_b,) = in_batched
+        if not y_is_b:
+            return fwd_vmap(y_b), False
+        if isinstance(axis_size, int) and axis_size < min_sc_batch:
+            return small_eval.eval_2d_fwd(y_b), True
+        return sc_fn(y_b), True
+
+    @custom_batching.custom_vmap
+    def bwd_vmap(y_1d: jax.Array, gp_1d: jax.Array) -> jax.Array:
+        return small_eval.eval_2d_bwd(y_1d[None, :], gp_1d[None, :])[0]
+
+    @bwd_vmap.def_vmap
+    def _bwd_vmap_rule(axis_size, in_batched, y_b, gp_b):
+        yb_flag, gpb_flag = in_batched
+        if not yb_flag:
+            y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+        if not gpb_flag:
+            gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+        if isinstance(axis_size, int) and axis_size < min_sc_batch:
+            return small_eval.eval_2d_bwd(y_b, gp_b), True
+        _, vjp_fn = jax.vjp(sc_fn, y_b)
+        return vjp_fn(gp_b)[0], True
+
+    @jax.custom_vjp
+    def op_1d(y_1d: jax.Array) -> jax.Array:
+        return fwd_vmap(y_1d)
+
+    op_1d.defvjp(lambda y: (fwd_vmap(y), y), lambda y, gp: (bwd_vmap(y, gp),))
+
+    def _call(y: jax.Array) -> jax.Array:
+        if y.ndim == 1:
+            return op_1d(y)
+        orig_batch = y.shape[:-1]
+        if all(isinstance(d, int) for d in orig_batch):
+            B = math.prod(orig_batch)
+            if B < min_sc_batch:
+                return small_eval(y)
+        return sc_fn(y)
+
+    return _call
+
+
 class CompiledBasisPlan:
-    """Algebraic Invariant-Ring + Adaptive Pallas/XLA/SIMD-Scan Execution Engine."""
+    """Algebraic Invariant-Ring + Adaptive Star-Chord/Pallas/XLA/SIMD-Scan Execution Engine."""
+
+    _STAR_CHORD_MIN_MONOS: int = 20_000
+    _GPU_STAR_CHORD_MIN_BATCH: int = 64
 
     def __init__(
         self,
@@ -1349,8 +1409,10 @@ class CompiledBasisPlan:
         self.has_irred_higher = len(irred_higher) > 0
         self.m_irr_total = 0
         self.n_irr_orbits = len(irred_higher)
+        self.star_chord_plan: Optional[StarChordPlan] = None
+        self.m_sc_saved = 0
         self._eval_irred_pure_fn_cache: Optional[Callable[[jax.Array], jax.Array]] = None
-        self._irr_pure_build_args: Optional[Tuple[np.ndarray, np.ndarray, int]] = None
+        self._irr_pure_build_args: Optional[Tuple[Any, ...]] = None
         if self.has_irred_higher:
             irr_orb_lens = np.array(
                 [orbit_len[k] for k in irred_higher], dtype=np.int32
@@ -1362,28 +1424,98 @@ class CompiledBasisPlan:
             irr_exps_u8 = np.vstack(irr_slices)
             max_irr_deg = max(1, int(irr_exps_u8.sum(axis=1).max()))
 
-            if self.platform == "gpu" and _HAS_PALLAS_TRITON and self.m_irr_total > 4096:
-                self.chosen_irred_backend = "pallas"
-                self.eval_irred_fn = PallasOrbitEvaluator(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, num_dist, dtype
-                )
-                # Defer pure-LAX fallback construction until Hessian/jacfwd/ONNX actually requests it
-                self._irr_pure_build_args = (irr_exps_u8, irr_orb_lens, max_irr_deg)
-            elif self.m_irr_total > 8192 or (
-                self.m_irr_total * self.n_irr_orbits > 200_000
+            def _build_irred_fallback(
+                exps_u8: np.ndarray, orb_lens: np.ndarray, max_d: int
             ):
-                self.chosen_irred_backend = "cpu_scan"
-                self.eval_irred_fn = build_cpu_chunked_scan_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
+                m_tot = int(orb_lens.sum())
+                n_orb = int(orb_lens.size)
+                if self.platform == "gpu" and _HAS_PALLAS_TRITON and m_tot > 4096:
+                    fn = PallasOrbitEvaluator(
+                        exps_u8, orb_lens, max_d, num_dist, dtype
+                    )
+                    return "pallas", fn, None, (exps_u8, orb_lens, max_d, m_tot)
+                if m_tot > 8192 or (m_tot * n_orb > 200_000):
+                    fn = build_cpu_chunked_scan_irred(
+                        exps_u8, orb_lens, max_d, dtype
+                    )
+                    return "cpu_scan", fn, None, (exps_u8, orb_lens, max_d, m_tot)
+                fn = build_xla_scatter_free_irred(exps_u8, orb_lens, max_d, dtype)
+                return "xla", fn, fn, None
+
+            min_sc_monos = int(self._STAR_CHORD_MIN_MONOS)
+            sc_plan = (
+                compile_star_chord_irred(
+                    flat_u8, orbit_len, irr_exps_u8, irr_orb_lens, dtype=dtype
                 )
-                # Defer pure-LAX fallback construction until Hessian/jacfwd/ONNX actually requests it
-                self._irr_pure_build_args = (irr_exps_u8, irr_orb_lens, max_irr_deg)
+                if self.m_irr_total >= min_sc_monos
+                else None
+            )
+
+            if sc_plan is not None and sc_plan.n_rem == 0:
+                self.star_chord_plan = sc_plan
+                self.m_sc_saved = sc_plan.saved_monos
+                self.chosen_irred_backend = "star_chord"
+                self._eval_irred_pure_fn_cache = sc_plan.eval_fn
+                if (
+                    self.platform == "gpu"
+                    and _HAS_PALLAS_TRITON
+                    and self.m_irr_total > 4096
+                ):
+                    pallas_small = PallasOrbitEvaluator(
+                        irr_exps_u8, irr_orb_lens, max_irr_deg, num_dist, dtype
+                    )
+                    self.eval_irred_fn = _build_gpu_adaptive_star_chord(
+                        sc_plan.eval_fn,
+                        pallas_small,
+                        min_sc_batch=int(self._GPU_STAR_CHORD_MIN_BATCH),
+                    )
+                else:
+                    self.eval_irred_fn = sc_plan.eval_fn
+            elif (
+                sc_plan is not None
+                and sc_plan.n_rem > 0
+                and sc_plan.saved_monos >= min_sc_monos
+            ):
+                self.star_chord_plan = sc_plan
+                self.m_sc_saved = sc_plan.saved_monos
+                rem_exps_u8 = irr_exps_u8[sc_plan.rem_rows]
+                rem_orb_lens = irr_orb_lens[sc_plan.rem_slots]
+                rem_max_deg = max(1, int(rem_exps_u8.sum(axis=1).max()))
+                rem_backend, rem_fn, rem_pure_fn, rem_pure_args = _build_irred_fallback(
+                    rem_exps_u8, rem_orb_lens, rem_max_deg
+                )
+                stitch_j = jnp.asarray(sc_plan.stitch_perm, dtype=jnp.int32)
+                sc_fn = sc_plan.eval_fn
+
+                def _stitch(fn_rem: Callable[[jax.Array], jax.Array]):
+                    def _eval(y: jax.Array) -> jax.Array:
+                        return jnp.concatenate([sc_fn(y), fn_rem(y)], axis=-1)[..., stitch_j]
+
+                    return _eval
+
+                self.chosen_irred_backend = f"star_chord+{rem_backend}"
+                self.eval_irred_fn = _stitch(rem_fn)
+                if rem_pure_fn is not None:
+                    self._eval_irred_pure_fn_cache = self.eval_irred_fn
+                else:
+                    # Defer pure-LAX remainder construction until Hessian/jacfwd/ONNX requests it
+                    self._irr_pure_build_args = (
+                        rem_backend,
+                        rem_pure_args,
+                        sc_fn,
+                        stitch_j,
+                    )
             else:
-                self.chosen_irred_backend = "xla"
-                self.eval_irred_fn = build_xla_scatter_free_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
+                backend, fn, pure_fn, pure_args = _build_irred_fallback(
+                    irr_exps_u8, irr_orb_lens, max_irr_deg
                 )
-                self._eval_irred_pure_fn_cache = self.eval_irred_fn
+                self.chosen_irred_backend = backend
+                self.eval_irred_fn = fn
+                if pure_fn is not None:
+                    self._eval_irred_pure_fn_cache = pure_fn
+                else:
+                    # Defer pure-LAX fallback construction until Hessian/jacfwd/ONNX actually requests it
+                    self._irr_pure_build_args = (backend, pure_args, None, None)
         else:
             self.chosen_irred_backend = "none"
             self.eval_irred_fn = None
@@ -1475,15 +1607,24 @@ class CompiledBasisPlan:
     def eval_irred_pure_fn(self) -> Optional[Callable[[jax.Array], jax.Array]]:
         """Lazily built pure-LAX irreducible evaluator for Hessian / jacfwd / ONNX export."""
         if self._eval_irred_pure_fn_cache is None and self._irr_pure_build_args is not None:
-            irr_exps_u8, irr_orb_lens, max_irr_deg = self._irr_pure_build_args
-            if self.chosen_irred_backend == "pallas" and self.m_irr_total <= 8192:
-                self._eval_irred_pure_fn_cache = build_xla_scatter_free_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, self.dtype
+            rem_backend, (exps_u8, orb_lens, max_deg, m_tot), sc_fn, stitch_j = (
+                self._irr_pure_build_args
+            )
+            if rem_backend == "pallas" and m_tot <= 8192:
+                rem_pure = build_xla_scatter_free_irred(
+                    exps_u8, orb_lens, max_deg, self.dtype
                 )
             else:
-                self._eval_irred_pure_fn_cache = build_pure_lax_chunked_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, self.dtype
+                rem_pure = build_pure_lax_chunked_irred(
+                    exps_u8, orb_lens, max_deg, self.dtype
                 )
+            if sc_fn is not None:
+                def _stitched_pure(y: jax.Array) -> jax.Array:
+                    return jnp.concatenate([sc_fn(y), rem_pure(y)], axis=-1)[..., stitch_j]
+
+                self._eval_irred_pure_fn_cache = _stitched_pure
+            else:
+                self._eval_irred_pure_fn_cache = rem_pure
         return self._eval_irred_pure_fn_cache
 
     @eval_irred_pure_fn.setter
@@ -1514,7 +1655,7 @@ class CompiledBasisPlan:
 
     def _should_use_gpu_1wave(self, batch_size: int, dt: Any) -> bool:
         """Return True when single-wave 1-pass evaluation beats multi-kernel/Pallas launch on GPU."""
-        if self._gpu_1wave_E_u8 is None:
+        if self._gpu_1wave_E_u8 is None or self.chosen_irred_backend == "star_chord":
             return False
         m = self.basis_info.num_flat_mono
         low_compression = self.m_irr_total >= (m // 2)
@@ -1530,7 +1671,7 @@ class CompiledBasisPlan:
 
     def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:
         """Return True when small-batch GPU descriptor evaluation beats Pallas launch latency."""
-        if self._gpu_1wave_E_u8 is None:
+        if self._gpu_1wave_E_u8 is None or self.chosen_irred_backend == "star_chord":
             return False
         m = self.basis_info.num_flat_mono
         return (
@@ -1546,7 +1687,11 @@ class CompiledBasisPlan:
         use_pure = pure_lax or is_export_or_symbolic_tracing(y)
         # Also fall back to pure-LAX JVP-capable evaluator if a forward-mode
         # JVPTracer is present (including inside BatchTracer for jacfwd(vmap)).
-        if not use_pure and self.chosen_irred_backend != "xla" and has_jvp_tracer(y):
+        if (
+            not use_pure
+            and self.chosen_irred_backend not in ("xla", "star_chord+xla")
+            and has_jvp_tracer(y)
+        ):
             use_pure = True
 
         irred_fn = self.eval_irred_pure_fn if use_pure else self.eval_irred_fn
@@ -1758,9 +1903,14 @@ class CompiledBasisPlan:
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)
+            use_sc_pure = (
+                isinstance(axis_size, int)
+                and self.chosen_irred_backend == "star_chord"
+                and axis_size >= int(self._GPU_STAR_CHORD_MIN_BATCH)
+            )
             prep = self.prepare_readout_weights(coeffs)
             fn_ring = lambda x1: self.energy_and_forces(
-                x1, lambda yv: self.readout_from_y_prepared(yv, prep)
+                x1, lambda yv: self.readout_from_y_prepared(yv, prep, pure_lax=use_sc_pure)
             )
             v_b, f_b = jax.vmap(fn_ring)(xb)
             return (v_b, f_b), (True, True)

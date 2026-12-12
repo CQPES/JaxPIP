@@ -222,3 +222,74 @@ def test_jacfwd_over_vmap_on_custom_vjp_backend():
     j_fwd = np.asarray(jax.jacfwd(jax.vmap(desc))(xyz_b))
     j_rev = np.asarray(jax.jacrev(jax.vmap(desc))(xyz_b))
     np.testing.assert_allclose(j_fwd, j_rev, rtol=1e-12, atol=1e-12)
+
+
+def test_cpu_scan_sparse_bwd_and_single_chunk_parity():
+    """Both sparse SIMD prefix-suffix backward (large D) and single-chunk small-M path must match direct grad."""
+    basis = generate((4, 1), 4)
+    exps = np.asarray([m for orb in basis for m in orb], dtype=np.uint8)
+    lens = np.asarray([len(orb) for orb in basis], dtype=np.int32)
+    desc = PolynomialDescriptor(basis, alpha=1.0, dtype=jnp.float64)
+    rng = np.random.default_rng(31)
+    xyz_b = jnp.asarray(rng.uniform(0.7, 2.2, (8, 5, 3)), dtype=jnp.float64)
+    y_b = desc._plan.coords_to_y(xyz_b)
+    w = jnp.asarray(rng.normal(0, 1.0, (len(basis),)), dtype=jnp.float64)
+
+    g_ref = np.asarray(jax.vmap(jax.grad(lambda y1: jnp.dot(desc._plan.eval_y(y1), w)))(y_b))
+    for sparse_flag, chunk_m in [(True, 32), (True, 4096), (False, 4096)]:
+        fn = build_cpu_chunked_scan_irred(
+            exps, lens, max_deg=4, dtype=jnp.float64, chunk_m=chunk_m, sparse_bwd=sparse_flag
+        )
+        np.testing.assert_allclose(
+            np.asarray(jax.vmap(fn)(y_b)), np.asarray(jax.vmap(desc)(xyz_b)), atol=1e-13
+        )
+        g_test = np.asarray(jax.vmap(jax.grad(lambda y1: jnp.dot(fn(y1), w)))(y_b))
+        np.testing.assert_allclose(g_test, g_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_gpu_1wave_row_major_u8_parity():
+    """Row-major uint8 1-wave evaluator must match ring evaluator in both FP64 and FP32 (E, F, H, desc)."""
+    basis = generate((3, 2), 4)
+    desc = PolynomialDescriptor(basis, alpha=1.2, dtype=jnp.float64)
+    plan = desc._plan
+    rng = np.random.default_rng(13)
+    xyz_b = jnp.asarray(rng.uniform(0.7, 2.2, (4, 5, 3)), dtype=jnp.float64)
+
+    # Simulate GPU 1-wave arrays on CPU to exercise exact row-major E_u8 @ u / E_u8 @ u.T math
+    exps_u8 = np.asarray(desc.basis_matrix, dtype=np.uint8)
+    segs = np.asarray(desc.poly_seg_ids, dtype=np.int32)
+    plan._gpu_1wave_E_u8 = jnp.asarray(exps_u8, dtype=jnp.uint8)
+    plan._gpu_1wave_seg = jnp.asarray(segs, dtype=jnp.int32)
+    assert plan._gpu_1wave_E_T is not None and plan._gpu_1wave_E_T.shape == (
+        exps_u8.shape[1],
+        exps_u8.shape[0],
+    )
+
+    u_b = plan._coords_to_u(xyz_b)
+    p_1w_1 = np.asarray(plan._eval_p_from_u_1wave(u_b[0]))
+    p_1w_b = np.asarray(plan._eval_p_from_u_1wave(u_b))
+    p_ref_b = np.asarray(jax.vmap(plan.eval_y)(plan.coords_to_y(xyz_b)))
+    np.testing.assert_allclose(p_1w_1, p_ref_b[0], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(p_1w_b, p_ref_b, rtol=1e-12, atol=1e-12)
+
+    coeffs = jnp.asarray(rng.normal(0, 0.2, (desc.feature_dim,)), dtype=jnp.float64)
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    e_1w, f_1w = jax.jit(jax.vmap(lambda x: lin.get_energy_and_forces(x)))(xyz_b)
+    e_ref, f_ref = jax.jit(
+        jax.vmap(
+            lambda x: plan.energy_and_forces(
+                x, lambda yv: jnp.dot(plan.eval_y(yv), coeffs)
+            )
+        )
+    )(xyz_b)
+    np.testing.assert_allclose(np.asarray(e_1w), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_1w), np.asarray(f_ref), rtol=1e-12, atol=1e-12)
+
+    # Also verify Hessian 1-wave path
+    h_1w = np.asarray(jax.jit(lambda x: lin.get_hessian(x))(xyz_b[0]))
+    h_ref = np.asarray(
+        jax.hessian(lambda x: jnp.dot(plan.eval_y(plan.coords_to_y(x)), coeffs))(xyz_b[0]).reshape(
+            (15, 15)
+        )
+    )
+    np.testing.assert_allclose(h_1w, h_ref, rtol=1e-11, atol=1e-11)

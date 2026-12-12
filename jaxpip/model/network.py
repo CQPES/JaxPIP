@@ -274,7 +274,7 @@ class PolynomialNeuralNetwork(eqx.Module):
 
         plan = self.descriptor._plan
         l0_w = self.layers.layers[0].weight
-        if plan._gpu_1wave_E_T is None or has_ad_tracer(xyz, l0_w):
+        if plan._gpu_1wave_E_u8 is None or has_ad_tracer(xyz, l0_w):
             pb = self._prepare_first_layer_readout(xyz.dtype)
             return plan.energy_and_forces(
                 xyz, lambda yv: self._energy_from_y_ring(yv, pb)

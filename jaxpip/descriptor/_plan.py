@@ -228,33 +228,46 @@ class PallasOrbitEvaluator:
         self.bwd_valid_j = jnp.asarray(bwd_valid, dtype=jnp.bool_)
 
         # Compact uint8 chunks for zero-atomic FP32 cuBLAS SGEMM backward
-        chunk_sgemm = 32768
-        n_sgemm_chunks = max(1, (self.num_monos + chunk_sgemm - 1) // chunk_sgemm)
-        pad_sg = n_sgemm_chunks * chunk_sgemm
-        sg_fac = np.zeros((self.max_deg, pad_sg), dtype=np.int32)
-        sg_seg = np.full(pad_sg, self.num_orbits, dtype=np.int32)
-        sg_val = np.zeros(pad_sg, dtype=np.bool_)
-        sg_exp = np.zeros((pad_sg, self.num_dist), dtype=np.uint8)
-        if self.num_monos > 0:
-            sg_fac[:, : self.num_monos] = fwd_factors
-            sg_seg[: self.num_monos] = bwd_seg[: self.num_monos]
-            sg_val[: self.num_monos] = True
-            sg_exp[: self.num_monos] = exps_u8
-        self._sg_chunk = chunk_sgemm
-        self._sg_fac_j = jnp.asarray(
-            sg_fac.T.reshape(n_sgemm_chunks, chunk_sgemm, self.max_deg),
-            dtype=jnp.int32,
-        )
-        self._sg_seg_j = jnp.asarray(
-            sg_seg.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.int32
-        )
-        self._sg_val_j = jnp.asarray(
-            sg_val.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.bool_
-        )
-        self._sg_exp_j = jnp.asarray(
-            sg_exp.reshape(n_sgemm_chunks, chunk_sgemm, self.num_dist),
-            dtype=jnp.uint8,
-        )
+        # Only worthwhile for medium-to-small D (<= 96); for large D, sparse
+        # factor kernels or 1-wave row-major GEMM avoid >95% zero-multiply waste.
+        if (
+            self.num_monos > 32768
+            and self.num_dist <= 96
+            and jnp.dtype(dtype) == jnp.float32
+        ):
+            chunk_sgemm = 32768
+            n_sgemm_chunks = max(1, (self.num_monos + chunk_sgemm - 1) // chunk_sgemm)
+            pad_sg = n_sgemm_chunks * chunk_sgemm
+            sg_fac = np.zeros((self.max_deg, pad_sg), dtype=np.int32)
+            sg_seg = np.full(pad_sg, self.num_orbits, dtype=np.int32)
+            sg_val = np.zeros(pad_sg, dtype=np.bool_)
+            sg_exp = np.zeros((pad_sg, self.num_dist), dtype=np.uint8)
+            if self.num_monos > 0:
+                sg_fac[:, : self.num_monos] = fwd_factors
+                sg_seg[: self.num_monos] = bwd_seg[: self.num_monos]
+                sg_val[: self.num_monos] = True
+                sg_exp[: self.num_monos] = exps_u8
+            self._sg_chunk = chunk_sgemm
+            self._sg_fac_j = jnp.asarray(
+                sg_fac.T.reshape(n_sgemm_chunks, chunk_sgemm, self.max_deg),
+                dtype=jnp.int32,
+            )
+            self._sg_seg_j = jnp.asarray(
+                sg_seg.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.int32
+            )
+            self._sg_val_j = jnp.asarray(
+                sg_val.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.bool_
+            )
+            self._sg_exp_j = jnp.asarray(
+                sg_exp.reshape(n_sgemm_chunks, chunk_sgemm, self.num_dist),
+                dtype=jnp.uint8,
+            )
+        else:
+            self._sg_chunk = 0
+            self._sg_fac_j = None
+            self._sg_seg_j = None
+            self._sg_val_j = None
+            self._sg_exp_j = None
 
         self._call_1d = self._build_callable()
 
@@ -375,7 +388,7 @@ class PallasOrbitEvaluator:
     def eval_2d_bwd(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
         B = y_2d.shape[0]
         dt = y_2d.dtype
-        if dt == jnp.float32 and B >= 32 and self.num_monos > 32768:
+        if dt == jnp.float32 and B >= 32 and self._sg_exp_j is not None:
             return self._eval_2d_bwd_fp32_sgemm(y_2d, gp_2d)
 
         D = self.num_dist
@@ -643,18 +656,24 @@ def build_cpu_chunked_scan_irred(
     max_deg: int,
     dtype: Any,
     chunk_m: int = 4096,
+    sparse_bwd: Optional[bool] = None,
 ) -> Callable[[jax.Array], jax.Array]:
-    """Memory-bounded CPU evaluator for massive bases (256k - 1.30M+ monomials).
+    """Memory-bounded CPU evaluator for medium-to-massive irreducible bases.
 
     - B == 1: flat 1D gather-product + sorted segment_sum (zero scan/cast overhead).
-    - B > 1: batch-last (CHUNK_M, B) SIMD segment_sum + BLAS GEMM backward (< 50 MB RAM).
+    - B > 1: batch-last (CHUNK_M, B) SIMD segment_sum forward; backward uses
+      BLAS GEMM for compact D (<= 128) and sparse SIMD prefix-suffix segment_sum
+      for large D (> 128) to avoid >95% zero-multiply waste (< 50 MB RAM).
     """
     m_total = int(exps_u8.shape[0])
     n_orb = int(orb_lens.size)
     num_dist = int(exps_u8.shape[1])
     max_deg = max(1, int(max_deg))
+    if chunk_m == 4096 and 0 < m_total <= 6144:
+        chunk_m = m_total
     n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
     pad_m = n_chunks * chunk_m
+    use_sparse_bwd = (num_dist > 128) if sparse_bwd is None else bool(sparse_bwd)
 
     factors = _extract_factors_fast(exps_u8, max_deg)
     fac_pad = np.zeros((max_deg, pad_m), dtype=np.int32)
@@ -671,12 +690,15 @@ def build_cpu_chunked_scan_irred(
     seg_chunks = jnp.asarray(seg_pad.reshape(n_chunks, chunk_m), dtype=jnp.int32)
     val_chunks = jnp.asarray(valid_pad.reshape(n_chunks, chunk_m), dtype=dtype)
 
-    exp_pad = np.zeros((pad_m, num_dist), dtype=np.uint8)
-    if m_total > 0:
-        exp_pad[:m_total] = exps_u8
-    exp_chunks = jnp.asarray(
-        exp_pad.reshape(n_chunks, chunk_m, num_dist), dtype=np.uint8
-    )
+    if not use_sparse_bwd:
+        exp_pad = np.zeros((pad_m, num_dist), dtype=np.uint8)
+        if m_total > 0:
+            exp_pad[:m_total] = exps_u8
+        exp_chunks = jnp.asarray(
+            exp_pad.reshape(n_chunks, chunk_m, num_dist), dtype=np.uint8
+        )
+    else:
+        exp_chunks = None
 
     flat_fac_rows = tuple(jnp.asarray(factors[c], dtype=jnp.int32) for c in range(max_deg))
     flat_seg_j = (
@@ -735,6 +757,31 @@ def build_cpu_chunked_scan_irred(
 
         y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
         gp_pad_T = jnp.concatenate([gp_2d.T, jnp.zeros((1, B), dtype=dt)], axis=0)
+
+        if use_sparse_bwd:
+            def body_sparse(gy_pad_acc, item):
+                f_blk, seg_blk, v_blk = item
+                v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+                vs = [y_pad_T[f_blk[:, c]] for c in range(max_deg)]
+                prefs = [None] * max_deg
+                prefs[0] = gp_pad_T[seg_blk] * v_cast[:, None]
+                for c in range(1, max_deg):
+                    prefs[c] = prefs[c - 1] * vs[c - 1]
+                suff = jnp.ones((chunk_m, B), dtype=dt)
+                gy_acc = gy_pad_acc
+                for c in range(max_deg - 1, -1, -1):
+                    contrib = prefs[c] * suff
+                    gy_acc = gy_acc + jax.ops.segment_sum(
+                        contrib, f_blk[:, c], num_segments=num_dist + 1
+                    )
+                    suff = suff * vs[c]
+                return gy_acc, None
+
+            gy0_pad = jnp.zeros((num_dist + 1, B), dtype=dt)
+            gy_pad, _ = jax.lax.scan(
+                body_sparse, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+            )
+            return gy_pad[1:].T
 
         def body(gy_T_acc, item):
             f_blk, seg_blk, v_blk, e_blk = item
@@ -846,15 +893,17 @@ class CompiledBasisPlan:
 
         self.platform = jax.devices()[0].platform
 
-        # Pre-store single-wave 1-pass GPU arrays ONLY when on GPU and M <= 65,536
-        if self.platform == "gpu" and 0 < num_flat_mono <= 65536:
-            self._gpu_1wave_E_T = jnp.asarray(raw_flat_u8.T, dtype=dtype)
+        # Pre-store compact row-major (M, D) uint8 arrays on GPU for single-wave
+        # 1-pass evaluation (coalesced aligned cuBLAS SGEMM E @ u.T without odd-M
+        # stride misalignment, <= 100 MB even at M = 350k).
+        if self.platform == "gpu" and 0 < num_flat_mono <= 400_000:
+            self._gpu_1wave_E_u8 = jnp.asarray(raw_flat_u8, dtype=jnp.uint8)
             self._gpu_1wave_seg = jnp.asarray(
                 np.repeat(np.arange(raw_num_poly, dtype=np.int32), raw_orbit_len),
                 dtype=jnp.int32,
             )
         else:
-            self._gpu_1wave_E_T = None
+            self._gpu_1wave_E_u8 = None
             self._gpu_1wave_seg = None
 
         raw_offsets = np.zeros(raw_num_poly + 1, dtype=np.int32)
@@ -1176,7 +1225,9 @@ class CompiledBasisPlan:
                         irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
                     )
                 )
-            elif self.m_irr_total > 8192:
+            elif self.m_irr_total > 8192 or (
+                self.m_irr_total * self.n_irr_orbits > 200_000
+            ):
                 self.chosen_irred_backend = "cpu_scan"
                 self.eval_irred_fn = build_cpu_chunked_scan_irred(
                     irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
@@ -1278,14 +1329,37 @@ class CompiledBasisPlan:
             return r * jnp.asarray(self.inv_neg_alpha, dtype=r.dtype)
         return jnp.asarray(self.ln_alpha, dtype=r.dtype) - jnp.log(r)
 
+    @property
+    def _gpu_1wave_E_T(self) -> Optional[jax.Array]:
+        """Backward-compatible transposed view (or None when 1-wave is disabled)."""
+        if self._gpu_1wave_E_u8 is None:
+            return None
+        return self._gpu_1wave_E_u8.T
+
     def _should_use_gpu_1wave(self, batch_size: int, dt: Any) -> bool:
-        """Return True when single-wave 1-pass evaluation beats multi-kernel ring launch latency on GPU."""
-        if self._gpu_1wave_E_T is None or len(self.compiled_steps) == 0:
+        """Return True when single-wave 1-pass evaluation beats multi-kernel/Pallas launch on GPU."""
+        if self._gpu_1wave_E_u8 is None:
             return False
         m = self.basis_info.num_flat_mono
+        low_compression = self.m_irr_total >= (m // 2)
         if jnp.dtype(dt) == jnp.float32:
-            return batch_size * m < 6_000_000
-        return batch_size * m < 1_000_000
+            if low_compression:
+                return batch_size <= 512 and batch_size * m <= 100_000_000
+            return len(self.compiled_steps) > 0 and batch_size * m < 6_000_000
+        if low_compression:
+            return batch_size * m < 1_000_000
+        return len(self.compiled_steps) > 0 and batch_size * m < 1_000_000
+
+    def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:
+        """Return True when small-batch GPU descriptor evaluation beats Pallas launch latency."""
+        if self._gpu_1wave_E_u8 is None:
+            return False
+        m = self.basis_info.num_flat_mono
+        return (
+            m <= 25_000
+            and self.m_irr_total >= (m // 2)
+            and batch_size * m <= 800_000
+        )
 
     # ------------------------------------------------------------------
     # Core Invariant-Ring evaluation & top-degree readout folding
@@ -1361,8 +1435,40 @@ class CompiledBasisPlan:
             p_run = jnp.concatenate([p_run, p_sol_top], axis=-1)
         return p_run[..., self.final_perm]
 
+    def _coords_to_u(self, xyz: jax.Array) -> jax.Array:
+        diff = xyz[..., self.idx_i, :] - xyz[..., self.idx_j, :]
+        r = jnp.linalg.norm(diff, axis=-1)
+        return self._r_to_u(r)
+
     def __call__(self, xyz: jax.Array) -> jax.Array:
-        return self.eval_y(self.coords_to_y(xyz))
+        if (
+            self._gpu_1wave_E_u8 is None
+            or self.basis_info.num_flat_mono > 25_000
+            or self.m_irr_total < (self.basis_info.num_flat_mono // 2)
+            or is_export_or_symbolic_tracing(xyz)
+            or has_ad_tracer(xyz)
+        ):
+            return self.eval_y(self.coords_to_y(xyz))
+
+        @custom_batching.custom_vmap
+        def _desc_1d(x1: jax.Array) -> jax.Array:
+            if not has_ad_tracer(x1) and self._should_use_gpu_1wave_desc(1):
+                return self._eval_p_from_u_1wave(self._coords_to_u(x1))
+            return self.eval_y(self.coords_to_y(x1))
+
+        @_desc_1d.def_vmap
+        def _desc_vmap(axis_size, in_b, xb):
+            if not in_b[0]:
+                return _desc_1d(xb), False
+            if (
+                isinstance(axis_size, int)
+                and not has_ad_tracer(xb)
+                and self._should_use_gpu_1wave_desc(axis_size)
+            ):
+                return self._eval_p_from_u_1wave(self._coords_to_u(xb)), True
+            return self.eval_y(self.coords_to_y(xb)), True
+
+        return _desc_1d(xyz)
 
     def prepare_readout_weights(self, A_raw: jax.Array):
         dt = A_raw.dtype
@@ -1411,27 +1517,23 @@ class CompiledBasisPlan:
     # GPU Single-Wave 1-Pass + Adaptive Batching for Linear & PIP-NN
     # ------------------------------------------------------------------
     def _eval_p_from_u_1wave(self, u: jax.Array) -> jax.Array:
-        E_T = (
-            self._gpu_1wave_E_T.astype(u.dtype)
-            if self._gpu_1wave_E_T.dtype != u.dtype
-            else self._gpu_1wave_E_T
-        )
-        flat_m = jnp.exp(u @ E_T)
+        E = self._gpu_1wave_E_u8.astype(u.dtype)
         if u.ndim == 1:
+            flat_m = jnp.exp(E @ u)
             return jax.ops.segment_sum(
                 flat_m,
                 self._gpu_1wave_seg,
                 num_segments=self.raw_num_poly,
                 indices_are_sorted=True,
             )
-        return jax.vmap(
-            lambda fm: jax.ops.segment_sum(
-                fm,
-                self._gpu_1wave_seg,
-                num_segments=self.raw_num_poly,
-                indices_are_sorted=True,
-            )
-        )(flat_m)
+        # Batched u: (B, D) -> E @ u.T: (M, B) keeps B contiguous for aligned cuBLAS & axis-0 segment_sum
+        flat_m_T = jnp.exp(E @ u.T)
+        return jax.ops.segment_sum(
+            flat_m_T,
+            self._gpu_1wave_seg,
+            num_segments=self.raw_num_poly,
+            indices_are_sorted=True,
+        ).T
 
     def linear_energy(self, xyz: jax.Array, coeffs: jax.Array) -> jax.Array:
         prep = self.prepare_readout_weights(coeffs)
@@ -1442,7 +1544,7 @@ class CompiledBasisPlan:
     ) -> Tuple[jax.Array, jax.Array]:
         if (
             is_export_or_symbolic_tracing(xyz)
-            or self._gpu_1wave_E_T is None
+            or self._gpu_1wave_E_u8 is None
             or has_ad_tracer(xyz, coeffs)
         ):
             prep = self.prepare_readout_weights(coeffs)
@@ -1453,14 +1555,10 @@ class CompiledBasisPlan:
         @custom_batching.custom_vmap
         def _lin_ef_1d(x1: jax.Array) -> Tuple[jax.Array, jax.Array]:
             if self._should_use_gpu_1wave(1, x1.dtype):
-                E_T = (
-                    self._gpu_1wave_E_T.astype(x1.dtype)
-                    if self._gpu_1wave_E_T.dtype != x1.dtype
-                    else self._gpu_1wave_E_T
-                )
+                E = self._gpu_1wave_E_u8.astype(x1.dtype)
                 c_flat = coeffs.astype(x1.dtype)[self._gpu_1wave_seg]
                 return self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(uv @ E_T), c_flat)
+                    x1, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
                 )
             prep = self.prepare_readout_weights(coeffs)
             return self.energy_and_forces(
@@ -1475,14 +1573,10 @@ class CompiledBasisPlan:
             if isinstance(axis_size, int) and self._should_use_gpu_1wave(
                 axis_size, xb.dtype
             ):
-                E_T = (
-                    self._gpu_1wave_E_T.astype(xb.dtype)
-                    if self._gpu_1wave_E_T.dtype != xb.dtype
-                    else self._gpu_1wave_E_T
-                )
+                E = self._gpu_1wave_E_u8.astype(xb.dtype)
                 c_flat = coeffs.astype(xb.dtype)[self._gpu_1wave_seg]
                 fn1 = lambda x1: self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(uv @ E_T), c_flat)
+                    x1, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)

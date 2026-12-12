@@ -106,14 +106,10 @@ class PolynomialLinearModel(eqx.Module):
     ) -> Tuple[jax.Array, jax.Array, jax.Array]:
         plan = self.descriptor._plan
         if plan._should_use_gpu_1wave(1, xyz.dtype):
-            E_T = (
-                plan._gpu_1wave_E_T.astype(xyz.dtype)
-                if plan._gpu_1wave_E_T.dtype != xyz.dtype
-                else plan._gpu_1wave_E_T
-            )
+            E = plan._gpu_1wave_E_u8.astype(xyz.dtype)
             c_flat = self.coeffs.astype(xyz.dtype)[plan._gpu_1wave_seg]
             return plan.energy_forces_and_hessian_from_u_1wave(
-                xyz, lambda uv: jnp.dot(jnp.exp(uv @ E_T), c_flat)
+                xyz, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
             )
         prep = plan.prepare_readout_weights(self.coeffs)
         return plan.energy_forces_and_hessian_from_y(

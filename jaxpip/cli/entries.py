@@ -58,7 +58,7 @@ def main() -> None:
     )
 
     show_parser.add_argument(
-        "basis_file", help="Path to JaxPIP basis file, .json or .json.gz"
+        "basis_file", help="Path to JaxPIP basis file, .json, .json.gz, or .npz"
     )
 
     gen_parser = subparsers.add_parser(
@@ -83,13 +83,19 @@ def main() -> None:
     gen_parser.add_argument(
         "json_file",
         nargs="?",
-        help="Output path (optional)",
+        help="Output path (optional; .json, .json.gz, or .npz)",
     )
 
     gen_parser.add_argument(
         "--gz",
         action="store_true",
         help="Compress with gzip",
+    )
+
+    gen_parser.add_argument(
+        "--npz",
+        action="store_true",
+        help="Write a compressed flat .npz basis (B uint8, s int32) instead of JSON",
     )
 
     args = parser.parse_args()
@@ -117,12 +123,41 @@ def main() -> None:
 
         print(basis_info)
     elif args.command == "show":
-        from jaxpip.basis import get_basis_info, load_basis
+        if args.basis_file.endswith(".npz"):
+            import math
 
-        basis_set = load_basis(args.basis_file)
-        basis_info = get_basis_info(basis_set)
+            import numpy as np
 
-        print(basis_info)
+            from jaxpip.descriptor._plan import _validate_flat_basis
+            from jaxpip.types import BasisInfo
+
+            with np.load(args.basis_file, allow_pickle=False) as z:
+                keys = z.files
+                b_key = "B" if "B" in keys else "basis_matrix"
+                s_key = "s" if "s" in keys else "poly_seg_ids"
+                if b_key not in keys or s_key not in keys:
+                    raise KeyError(
+                        "expected keys ('B', 's') or "
+                        f"('basis_matrix', 'poly_seg_ids'), got {keys}"
+                    )
+                B, s = _validate_flat_basis(z[b_key], z[s_key])
+
+            # Compute the info directly in flat form (no nested list expansion).
+            num_dist = int(B.shape[1])
+            basis_info = BasisInfo(
+                num_atoms=(1 + math.isqrt(1 + 8 * num_dist)) // 2,
+                num_flat_mono=int(B.shape[0]),
+                num_poly=int(s.max()) + 1,
+                max_degree=int(B.sum(axis=1, dtype=np.int32).max()),
+            )
+            print(basis_info)
+        else:
+            from jaxpip.basis import get_basis_info, load_basis
+
+            basis_set = load_basis(args.basis_file)
+            basis_info = get_basis_info(basis_set)
+
+            print(basis_info)
     elif args.command == "gen":
         import gzip
         import json as json_lib
@@ -134,18 +169,35 @@ def main() -> None:
         basis_set = generate(counts, args.degree)
 
         target_path = args.json_file
+        use_npz = bool(args.npz) or (target_path or "").endswith(".npz")
         if not target_path:
             label = "MOL_" + "_".join(str(c) for c in counts)
-            target_path = f"{label}_{args.degree}.json"
-        if args.gz and not target_path.endswith(".gz"):
-            target_path += ".gz"
+            ext = ".npz" if use_npz else ".json"
+            target_path = f"{label}_{args.degree}{ext}"
 
-        if target_path.endswith(".json.gz"):
-            with gzip.open(target_path, "wt") as f:
-                json_lib.dump(basis_set, f)
+        if use_npz:
+            import numpy as np
+
+            from jaxpip.basis import flatten_basis
+
+            if not target_path.endswith(".npz"):
+                target_path += ".npz"
+            exponents, segments = flatten_basis(basis_set)
+            np.savez_compressed(
+                target_path,
+                B=np.asarray(exponents, dtype=np.uint8),
+                s=np.asarray(segments, dtype=np.int32),
+            )
         else:
-            with open(target_path, "w") as f:
-                json_lib.dump(basis_set, f)
+            if args.gz and not target_path.endswith(".gz"):
+                target_path += ".gz"
+
+            if target_path.endswith(".json.gz"):
+                with gzip.open(target_path, "wt") as f:
+                    json_lib.dump(basis_set, f)
+            else:
+                with open(target_path, "w") as f:
+                    json_lib.dump(basis_set, f)
 
         print(f"Generated JaxPIP basis: {target_path}")
 

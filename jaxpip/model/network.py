@@ -178,6 +178,7 @@ class PolynomialNeuralNetwork(eqx.Module):
             "dtype": jnp.dtype(self.dtype).name,
             "hidden_layers": self._hidden_layers,
             "activation": self._activation_name,
+            "basis_sha256": self.descriptor._plan.basis_fingerprint(),
         }
 
         with open(model_file, "wb") as f:
@@ -204,6 +205,16 @@ class PolynomialNeuralNetwork(eqx.Module):
                 decay_kernel=hyperparams.get("decay_kernel", "morse"),
                 dtype=jnp.dtype(hyperparams.get("dtype", "float64")),
             )
+
+            saved_sha256 = hyperparams.get("basis_sha256")
+            if saved_sha256 is not None:
+                loaded_sha256 = descriptor._plan.basis_fingerprint()
+                if saved_sha256 != loaded_sha256:
+                    raise ValueError(
+                        "Checkpoint basis mismatch: the model was saved with a "
+                        f"different basis (checkpoint basis_sha256={saved_sha256}, "
+                        f"loaded basis_sha256={loaded_sha256})."
+                    )
 
             skeleton = cls(
                 descriptor=descriptor,

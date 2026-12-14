@@ -20,6 +20,7 @@ of the six families, is reported in ``rem_slots`` for the caller's fallback.
 from __future__ import annotations
 
 import itertools
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -631,7 +632,7 @@ def compile_star_chord_irred(
     if flat_u8.shape[1] == 0 or irr_orb_lens.size == 0 or irr_exps_u8.shape[0] == 0:
         return None
 
-    tri, pair_idx = _pair_layout(int((1 + (1 + 8 * flat_u8.shape[1]) ** 0.5) / 2))
+    tri, pair_idx = _pair_layout((1 + math.isqrt(1 + 8 * flat_u8.shape[1])) // 2)
     n_atoms = int(tri.shape[0])
     iu, ju = np.triu_indices(n_atoms, k=1)
     block_of, block_sizes = _infer_atom_blocks(flat_u8, orbit_len, tri)

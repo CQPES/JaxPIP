@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import hashlib
 import itertools
 import math
 from typing import Any, Callable, Optional, Tuple
@@ -24,9 +25,10 @@ except Exception:
     plgpu = None
     _HAS_PALLAS_TRITON = False
 
-# Snapshot original eqx.nn.Linear.__call__ at import time so we can detect
-# jax2onnx._activate_plugin_worlds() monkeypatching in O(1) pointer check.
+# Snapshot original eqx.nn.Linear.__call__ and jnp.matmul at import time so we
+# can detect/bypass jax2onnx._activate_plugin_worlds() monkeypatching in O(1).
 _ORIG_EQX_LINEAR_CALL = eqx.nn.Linear.__call__
+_ORIG_JNP_MATMUL = jnp.matmul
 
 
 def is_export_or_symbolic_tracing(arr: jax.Array) -> bool:
@@ -64,6 +66,16 @@ def has_jvp_tracer(*arrays: Any) -> bool:
             else:
                 break
     return False
+
+
+def _mm_hi(a: jax.Array, b: jax.Array) -> jax.Array:
+    """Matmul pinned to HIGHEST precision so Tensor Core GPUs cannot drop to TF32.
+
+    Calls the pre-monkeypatch ``jnp.matmul`` so ``jax2onnx``'s ``JnpMatmulPlugin``
+    (whose vmap batch rule mishandles 1D x 2D matmuls) is bypassed and JAX
+    lowers directly to ``lax.dot_general`` with ``Precision.HIGHEST``.
+    """
+    return _ORIG_JNP_MATMUL(a, b, precision=jax.lax.Precision.HIGHEST)
 
 
 def _select_pivots_sparse(
@@ -586,12 +598,12 @@ def build_xla_scatter_free_irred(
         safe_y = jnp.where(y != 0.0, y, jnp.ones_like(y))
         rel_dy = jnp.where(y != 0.0, dy / safe_y, jnp.zeros_like(dy))
         E_cast = E_irr.astype(y.dtype) if E_irr.dtype != y.dtype else E_irr
-        dm = m * (rel_dy @ E_cast.T)
+        dm = m * _mm_hi(rel_dy, E_cast.T)
         return m, dm
 
     def eval_orbits(y: jax.Array) -> jax.Array:
         W_cast = W_irr_j.astype(y.dtype) if W_irr_j.dtype != y.dtype else W_irr_j
-        return eval_monos(y) @ W_cast
+        return _mm_hi(eval_monos(y), W_cast)
 
     return eval_orbits
 
@@ -1089,7 +1101,7 @@ class CompiledBasisPlan:
 
         raw_num_poly = int(raw_orbit_len.shape[0])
         num_dist = int(raw_flat_u8.shape[1])
-        num_atoms = int((1 + (1 + 8 * num_dist) ** 0.5) / 2)
+        num_atoms = (1 + math.isqrt(1 + 8 * num_dist)) // 2
         self.raw_num_poly = raw_num_poly
         self.num_dist = num_dist
         self.num_atoms = num_atoms
@@ -1100,6 +1112,8 @@ class CompiledBasisPlan:
 
         self.raw_orbit_len = raw_orbit_len
         self.raw_flat_u8 = raw_flat_u8
+        # Lazily computed SHA-256 of the raw basis; None until save()/from_file() asks.
+        self._basis_fingerprint: Optional[str] = None
         self.basis_info = BasisInfo(
             num_atoms=num_atoms,
             num_flat_mono=num_flat_mono,
@@ -1623,6 +1637,25 @@ class CompiledBasisPlan:
             self.raw_to_uniq_j = None
         self.run_to_uniq = jnp.asarray(running_order, dtype=jnp.int32)
 
+    def basis_fingerprint(self) -> str:
+        """Hex SHA-256 digest of the raw flat basis, computed once and cached.
+
+        Covers the ``(M, D)`` shape, the polynomial count, the uint8 exponent
+        matrix and the int32 orbit lengths, so any change to the basis content
+        or ordering produces a different digest.  ``Init`` pays nothing until
+        ``save()`` / ``from_file()`` requests it.
+        """
+        if self._basis_fingerprint is None:
+            h = hashlib.sha256()
+            h.update(
+                f"{self.raw_flat_u8.shape[0]}:{self.raw_flat_u8.shape[1]}:"
+                f"{self.raw_orbit_len.shape[0]}|".encode("ascii")
+            )
+            h.update(np.ascontiguousarray(self.raw_flat_u8, dtype=np.uint8).tobytes())
+            h.update(np.ascontiguousarray(self.raw_orbit_len, dtype=np.int32).tobytes())
+            self._basis_fingerprint = h.hexdigest()
+        return self._basis_fingerprint
+
     # ------------------------------------------------------------------
     # Coordinate -> y / u transformations
     # ------------------------------------------------------------------
@@ -1801,7 +1834,7 @@ class CompiledBasisPlan:
             init_parts.append(jnp.broadcast_to(d0, batch_shape + (self.n_deg0,)))
         if self.W_deg1 is not None:
             w1 = self.W_deg1.astype(dt) if self.W_deg1.dtype != dt else self.W_deg1
-            init_parts.append(y @ w1)
+            init_parts.append(_mm_hi(y, w1))
         if p_irr_all is not None:
             init_parts.append(p_irr_all)
         p_run = (
@@ -1819,10 +1852,10 @@ class CompiledBasisPlan:
             ri, rj, irr_slots, _, Wp_j, Wi_j = self.compiled_steps[step_idx]
             p_prod = p_run[..., ri] * p_run[..., rj]
             wp = Wp_j.astype(dt) if Wp_j.dtype != dt else Wp_j
-            p_sol_d = p_prod @ wp
+            p_sol_d = _mm_hi(p_prod, wp)
             if Wi_j is not None:
                 wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
-                p_sol_d = p_sol_d + p_irr_all[..., irr_slots] @ wi
+                p_sol_d = p_sol_d + _mm_hi(p_irr_all[..., irr_slots], wi)
             p_run = jnp.concatenate([p_run, p_sol_d], axis=-1)
 
         top_info = None
@@ -1841,10 +1874,10 @@ class CompiledBasisPlan:
         if top_info is not None:
             p_prod, irr_slots, _, Wp_j, Wi_j = top_info
             wp = Wp_j.astype(dt) if Wp_j.dtype != dt else Wp_j
-            p_sol_top = p_prod @ wp
+            p_sol_top = _mm_hi(p_prod, wp)
             if Wi_j is not None:
                 wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
-                p_sol_top = p_sol_top + p_irr_all[..., irr_slots] @ wi
+                p_sol_top = p_sol_top + _mm_hi(p_irr_all[..., irr_slots], wi)
             p_run = jnp.concatenate([p_run, p_sol_top], axis=-1)
         return p_run[..., self.final_perm]
 
@@ -1906,10 +1939,10 @@ class CompiledBasisPlan:
         A_pre = A_run[:n_pre]
         A_sol = A_run[n_pre:]
         wp = Wp_j.astype(dt) if Wp_j.dtype != dt else Wp_j
-        A_prod_top = wp @ A_sol
+        A_prod_top = _mm_hi(wp, A_sol)
         if Wi_j is not None:
             wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
-            A_pre = A_pre.at[irr_run_idx].add(wi @ A_sol)
+            A_pre = A_pre.at[irr_run_idx].add(_mm_hi(wi, A_sol))
         return ("folded", A_pre, A_prod_top)
 
     def readout_from_y_prepared(
@@ -1919,12 +1952,12 @@ class CompiledBasisPlan:
         if prepared[0] == "direct":
             a_raw = prepared[1]
             a_cast = a_raw.astype(dt) if a_raw.dtype != dt else a_raw
-            return self.eval_y(y, pure_lax=pure_lax) @ a_cast
+            return _mm_hi(self.eval_y(y, pure_lax=pure_lax), a_cast)
         _, A_pre, A_prod_top = prepared
         a_pre = A_pre.astype(dt) if A_pre.dtype != dt else A_pre
         a_top = A_prod_top.astype(dt) if A_prod_top.dtype != dt else A_prod_top
         p_run, top_info, _ = self._eval_core(y, pure_lax=pure_lax)
-        return p_run @ a_pre + top_info[0] @ a_top
+        return _mm_hi(p_run, a_pre) + _mm_hi(top_info[0], a_top)
 
     # ------------------------------------------------------------------
     # GPU Single-Wave 1-Pass + Adaptive Batching for Linear & PIP-NN
@@ -1932,7 +1965,7 @@ class CompiledBasisPlan:
     def _eval_p_from_u_1wave(self, u: jax.Array) -> jax.Array:
         E = self._get_gpu_1wave_E(u.dtype)
         if u.ndim == 1:
-            flat_m = jnp.exp(E @ u)
+            flat_m = jnp.exp(_mm_hi(E, u))
             return jax.ops.segment_sum(
                 flat_m,
                 self._gpu_1wave_seg,
@@ -1940,7 +1973,7 @@ class CompiledBasisPlan:
                 indices_are_sorted=True,
             )
         # Batched u: (B, D) -> E @ u.T: (M, B) keeps B contiguous for aligned cuBLAS & axis-0 segment_sum
-        flat_m_T = jnp.exp(E @ u.T)
+        flat_m_T = jnp.exp(_mm_hi(E, u.T))
         return jax.ops.segment_sum(
             flat_m_T,
             self._gpu_1wave_seg,
@@ -1971,7 +2004,7 @@ class CompiledBasisPlan:
                 E = self._get_gpu_1wave_E(x1.dtype)
                 c_flat = coeffs.astype(x1.dtype)[self._gpu_1wave_seg]
                 return self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
+                    x1, lambda uv: jnp.dot(jnp.exp(_mm_hi(E, uv)), c_flat)
                 )
             prep = self.prepare_readout_weights(coeffs)
             return self.energy_and_forces(
@@ -1989,7 +2022,7 @@ class CompiledBasisPlan:
                 E = self._get_gpu_1wave_E(xb.dtype)
                 c_flat = coeffs.astype(xb.dtype)[self._gpu_1wave_seg]
                 fn1 = lambda x1: self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
+                    x1, lambda uv: jnp.dot(jnp.exp(_mm_hi(E, uv)), c_flat)
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)

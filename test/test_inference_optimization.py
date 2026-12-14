@@ -1382,3 +1382,167 @@ def test_pure_lax_chunked_irred_flat_small_basis(monkeypatch):
     np.testing.assert_allclose(
         np.asarray(big_fn(jnp.asarray([0.5, 0.7]))), np.array([n_big * 0.5]), rtol=1e-14
     )
+
+
+# ----------------------------------------------------------------------
+# TF32 guard: invariant-ring / readout / 1-wave matmuls pin Precision.HIGHEST
+# ----------------------------------------------------------------------
+
+
+def _dot_general_precisions(root):
+    """Precision params of every dot_general, recursing into nested sub-jaxprs."""
+    found = []
+
+    def visit(obj):
+        if hasattr(obj, "jaxpr") and hasattr(obj, "consts"):  # ClosedJaxpr
+            visit(obj.jaxpr)
+        elif hasattr(obj, "eqns"):  # Jaxpr
+            for eqn in obj.eqns:
+                if eqn.primitive.name == "dot_general":
+                    found.append(eqn.params["precision"])
+                for v in eqn.params.values():
+                    visit(v)
+        elif isinstance(obj, (tuple, list)):
+            for v in obj:
+                visit(v)
+
+    visit(root)
+    return found
+
+
+def test_highest_precision_dot_general_in_jaxpr():
+    """_eval_core / eval_y / readout_from_y_prepared / _eval_p_from_u_1wave must emit
+    Precision.HIGHEST on every dot_general so TF32 cannot silently trigger on GPU."""
+    from jaxpip.descriptor._plan import build_xla_scatter_free_irred
+
+    basis = generate((4, 1), 5)
+    desc = PolynomialDescriptor(basis, alpha=1.2, dtype=jnp.float64)
+    plan = desc._plan
+    assert len(plan.compiled_steps) >= 1
+
+    rng = np.random.default_rng(123)
+    y = jnp.asarray(rng.uniform(0.3, 0.9, plan.num_dist))
+    highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+
+    def assert_all_highest(fn, *args):
+        precs = _dot_general_precisions(jax.make_jaxpr(fn)(*args))
+        assert precs, "expected at least one dot_general in the jaxpr"
+        assert all(p == highest for p in precs), precs
+
+    assert_all_highest(lambda v: plan._eval_core(v)[0], y)
+    assert_all_highest(plan.eval_y, y)
+
+    # Folded readout (p_run @ A_pre + top_info[0] @ A_top) and direct readout.
+    coeffs = jnp.asarray(rng.normal(0, 0.2, desc.feature_dim))
+    prep_folded = plan.prepare_readout_weights(coeffs)
+    assert prep_folded[0] == "folded"
+    assert_all_highest(lambda v: plan.readout_from_y_prepared(v, prep_folded), y)
+    n_sol_top = plan.compiled_steps[-1][4].shape[1]
+    prep_direct = plan.prepare_readout_weights(
+        jnp.asarray(rng.normal(0, 0.2, (desc.feature_dim, n_sol_top)))
+    )
+    assert prep_direct[0] == "direct"
+    assert_all_highest(lambda v: plan.readout_from_y_prepared(v, prep_direct), y)
+
+    # Simulated GPU 1-wave arrays: both E @ u and E @ u.T must stay HIGHEST.
+    plan._gpu_1wave_E_u8 = jnp.asarray(desc.basis_matrix)
+    plan._gpu_1wave_seg = jnp.asarray(desc.poly_seg_ids)
+    xyz_b = jnp.asarray(rng.uniform(0.7, 2.2, (4, 5, 3)))
+    u_b = plan._coords_to_u(xyz_b)
+    assert_all_highest(plan._eval_p_from_u_1wave, u_b[0])
+    assert_all_highest(plan._eval_p_from_u_1wave, u_b)
+
+    # XLA scatter-free evaluator: forward orbit sum and its JVP-rule matmul.
+    exps = np.asarray([m for orb in basis for m in orb], dtype=np.uint8)
+    lens = np.asarray([len(orb) for orb in basis], dtype=np.int32)
+    xla_fn = build_xla_scatter_free_irred(exps, lens, max_deg=5, dtype=jnp.float64)
+    assert_all_highest(xla_fn, y)
+    assert_all_highest(lambda v: jax.jvp(xla_fn, (v,), (jnp.ones_like(v),))[1], y)
+
+
+def test_checkpoint_basis_fingerprint_match_mismatch_legacy(tmp_path):
+    """save() records basis_sha256; from_file verifies it across .json.gz / .npz,
+    rejects mismatched or reordered bases, and still loads legacy checkpoints."""
+    import hashlib
+
+    basis = generate((3, 2), 3)
+    B, s = _flat_form(basis)
+    npz_path = _write_npz(tmp_path / "basis.npz", B=B, s=s)
+    json_path = str(tmp_path / "basis.json.gz")
+    with gzip.open(json_path, "wt") as f:
+        json.dump(basis, f)
+
+    desc = PolynomialDescriptor.from_file(json_path)
+    plan = desc._plan
+    # Lazy: nothing computed until requested, then cached on the plan.
+    assert plan._basis_fingerprint is None
+    fp = plan.basis_fingerprint()
+    assert plan._basis_fingerprint == fp
+    assert plan.basis_fingerprint() == fp
+
+    # Exact digest format: shape header | uint8 B bytes | int32 orbit lengths.
+    h = hashlib.sha256()
+    orbit_len = np.asarray([len(orb) for orb in basis], dtype=np.int32)
+    h.update(f"{B.shape[0]}:{B.shape[1]}:{orbit_len.shape[0]}|".encode("ascii"))
+    h.update(np.ascontiguousarray(B, dtype=np.uint8).tobytes())
+    h.update(np.ascontiguousarray(orbit_len, dtype=np.int32).tobytes())
+    assert fp == h.hexdigest()
+    # The same basis loaded from .npz has the identical fingerprint.
+    assert PolynomialDescriptor.from_file(npz_path)._plan.basis_fingerprint() == fp
+
+    rng = np.random.default_rng(5)
+    coeffs = jnp.asarray(rng.normal(0, 0.2, desc.feature_dim))
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    nn = PolynomialNeuralNetwork(desc, [8], key=jax.random.PRNGKey(1))
+    lin_file = lin.save(str(tmp_path / "lin.eqx"))
+    nn_file = nn.save(str(tmp_path / "nn.eqx"))
+    for path in (lin_file, nn_file):
+        with open(path, "rb") as f:
+            hp = json.loads(f.readline().decode("utf-8"))
+        assert hp["basis_sha256"] == fp
+
+    # Matching basis reloads identically from both .json.gz and .npz.
+    xyz = jnp.asarray(rng.uniform(0.7, 2.2, (5, 3)))
+    for basis_file in (json_path, npz_path):
+        lin_l = PolynomialLinearModel.from_file(basis_file, lin_file)
+        nn_l = PolynomialNeuralNetwork.from_file(basis_file, nn_file)
+        np.testing.assert_allclose(
+            np.asarray(lin_l.get_energy(xyz)), np.asarray(lin.get_energy(xyz)),
+            rtol=1e-13, atol=1e-13,
+        )
+        np.testing.assert_allclose(
+            np.asarray(nn_l.get_energy(xyz)), np.asarray(nn.get_energy(xyz)),
+            rtol=1e-13, atol=1e-13,
+        )
+
+    # Mismatched basis (different degree) and reordered basis both raise ValueError.
+    other_path = str(tmp_path / "other.json.gz")
+    with gzip.open(other_path, "wt") as f:
+        json.dump(generate((3, 2), 4), f)
+    reorder_path = str(tmp_path / "reorder.json.gz")
+    with gzip.open(reorder_path, "wt") as f:
+        json.dump(basis[::-1], f)
+    for bad_path in (other_path, reorder_path):
+        with pytest.raises(ValueError, match="basis mismatch"):
+            PolynomialLinearModel.from_file(bad_path, lin_file)
+        with pytest.raises(ValueError, match="basis mismatch"):
+            PolynomialNeuralNetwork.from_file(bad_path, nn_file)
+
+    # Legacy checkpoints without basis_sha256 still load (backward compatible).
+    for src, legacy_name, cls, ref in (
+        (lin_file, "lin_legacy.eqx", PolynomialLinearModel, lin),
+        (nn_file, "nn_legacy.eqx", PolynomialNeuralNetwork, nn),
+    ):
+        with open(src, "rb") as f:
+            hp = json.loads(f.readline().decode("utf-8"))
+            rest = f.read()
+        del hp["basis_sha256"]
+        legacy_file = str(tmp_path / legacy_name)
+        with open(legacy_file, "wb") as f:
+            f.write((json.dumps(hp) + "\n").encode("utf-8"))
+            f.write(rest)
+        model_l = cls.from_file(json_path, legacy_file)
+        np.testing.assert_allclose(
+            np.asarray(model_l.get_energy(xyz)), np.asarray(ref.get_energy(xyz)),
+            rtol=1e-13, atol=1e-13,
+        )

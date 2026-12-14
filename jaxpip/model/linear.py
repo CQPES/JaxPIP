@@ -7,6 +7,7 @@ import jax
 from jax import numpy as jnp
 
 from jaxpip.descriptor import PolynomialDescriptor
+from jaxpip.descriptor._plan import _mm_hi
 
 
 class PolynomialLinearModel(eqx.Module):
@@ -56,6 +57,7 @@ class PolynomialLinearModel(eqx.Module):
             "alpha": float(self.descriptor.alpha),
             "decay_kernel": self.descriptor.decay_kernel,
             "dtype": jnp.dtype(self.dtype).name,
+            "basis_sha256": self.descriptor._plan.basis_fingerprint(),
         }
 
         with open(model_file, "wb") as f:
@@ -83,6 +85,16 @@ class PolynomialLinearModel(eqx.Module):
                 dtype=jnp.dtype(hyperparams.get("dtype", "float64")),
             )
 
+            saved_sha256 = hyperparams.get("basis_sha256")
+            if saved_sha256 is not None:
+                loaded_sha256 = descriptor._plan.basis_fingerprint()
+                if saved_sha256 != loaded_sha256:
+                    raise ValueError(
+                        "Checkpoint basis mismatch: the model was saved with a "
+                        f"different basis (checkpoint basis_sha256={saved_sha256}, "
+                        f"loaded basis_sha256={loaded_sha256})."
+                    )
+
             skeleton = cls(descriptor=descriptor)
             model = eqx.tree_deserialise_leaves(f, skeleton)
 
@@ -109,7 +121,12 @@ class PolynomialLinearModel(eqx.Module):
             E = plan._get_gpu_1wave_E(xyz.dtype)
             c_flat = self.coeffs.astype(xyz.dtype)[plan._gpu_1wave_seg]
             return plan.energy_forces_and_hessian_from_u_1wave(
-                xyz, lambda uv: jnp.dot(jnp.exp(E @ uv), c_flat)
+                xyz,
+                lambda uv: jnp.dot(
+                    jnp.exp(_mm_hi(E, uv)),
+                    c_flat,
+                    precision=jax.lax.Precision.HIGHEST,
+                ),
             )
         prep = plan.prepare_readout_weights(self.coeffs)
         return plan.energy_forces_and_hessian_from_y(

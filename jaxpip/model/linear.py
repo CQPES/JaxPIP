@@ -105,7 +105,7 @@ class PolynomialLinearModel(eqx.Module):
         xyz: jax.Array,
     ) -> Tuple[jax.Array, jax.Array, jax.Array]:
         plan = self.descriptor._plan
-        if plan._should_use_gpu_1wave(1, xyz.dtype):
+        if plan._should_use_gpu_1wave_hessian(xyz.dtype):
             E = plan._get_gpu_1wave_E(xyz.dtype)
             c_flat = self.coeffs.astype(xyz.dtype)[plan._gpu_1wave_seg]
             return plan.energy_forces_and_hessian_from_u_1wave(

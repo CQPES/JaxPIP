@@ -16,6 +16,7 @@ from jaxpip.descriptor._plan import (
     build_pure_lax_chunked_irred,
 )
 from jaxpip.interface import JaxPIPCalculator
+from jaxpip.types import BasisInfo
 from jaxpip.model import PolynomialLinearModel, PolynomialNeuralNetwork
 
 from conftest import WATER_BASIS, WATER_XYZ, reference_pip
@@ -1038,3 +1039,346 @@ def test_gpu_adaptive_star_chord_batch_dispatch(monkeypatch):
     np.testing.assert_allclose(np.asarray(v12), np.asarray(v_ref), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(np.asarray(g12), np.asarray(g_ref), rtol=1e-12, atol=1e-12)
 
+_ETHANOL_NPZ = os.path.expanduser("~/SC-PIP-NN/rmd17_bases/ethanol_d4k4.npz")
+
+
+def _mock_gpu_plan(backend, m, n_atoms, num_dist, m_irr=None, steps=1):
+    """A real small plan whose bookkeeping is patched to a synthetic GPU-sized basis."""
+    plan = PolynomialDescriptor.from_flat(*_flat_form(generate((3, 2), 4)))._plan
+    plan._gpu_1wave_E_u8 = jnp.zeros((1,), dtype=jnp.uint8)
+    plan._gpu_1wave_seg = jnp.zeros((1,), dtype=jnp.int32)
+    plan.chosen_irred_backend = backend
+    plan.basis_info = BasisInfo(
+        num_atoms=n_atoms, num_flat_mono=m, num_poly=plan.num_poly, max_degree=4
+    )
+    plan.num_atoms = n_atoms
+    plan.num_dist = num_dist
+    plan.m_irr_total = m // 2 if m_irr is None else m_irr
+    plan.compiled_steps = [None] * steps
+    return plan
+
+
+@pytest.mark.parametrize(
+    "dtype,m,n_atoms,num_dist,expected",
+    [
+        (jnp.float64, 61_601, 12, 66, False),  # benzene keeps Star-Chord in FP64
+        (jnp.float32, 61_601, 12, 66, True),  # benzene: 36 * 61_601 * 66 = 1.46e8
+        (jnp.float32, 261_268, 12, 66, False),  # 36 * 261_268 * 66 = 6.2e8 > 5e8
+        (jnp.float32, 2_000_000, 21, 210, False),  # aspirin-like
+    ],
+)
+def test_gpu_1wave_hessian_routing_star_chord(dtype, m, n_atoms, num_dist, expected):
+    plan = _mock_gpu_plan("star_chord", m, n_atoms, num_dist)
+    assert plan._should_use_gpu_1wave_hessian(dtype) is expected
+
+
+def test_gpu_1wave_hessian_routing_other_backends():
+    """pallas follows the 512 MB tangent guard, xla delegates, CPU (no 1-wave arrays) is False."""
+    # a5b2c_full_d5-like (N = 8, D = 28 > 3N = 24): 24 * 237_336 * 4 = 22.8 MB / 45.6 MB.
+    a5 = _mock_gpu_plan("pallas", 237_336, 8, 28)
+    assert a5._should_use_gpu_1wave_hessian(jnp.float32) is True
+    assert a5._should_use_gpu_1wave_hessian(jnp.float64) is True
+    # ch4-like (N = 5, D = 10 <= 3N): n_cols = D = 10.  uracil (N = 12, D = 66 > 3N) clips to n_cols = 36.
+    small_d = _mock_gpu_plan("pallas", 5_521, 5, 10)
+    assert small_d._should_use_gpu_1wave_hessian(jnp.float64) is True
+    uracil_like = _mock_gpu_plan("pallas", 17_130, 12, 66)
+    assert uracil_like._should_use_gpu_1wave_hessian(jnp.float64) is True
+    assert uracil_like._should_use_gpu_1wave_hessian(jnp.float32) is True
+    # Huge basis: 24 * 6_000_000 * 4 = 576 MB > 512 MB.
+    huge = _mock_gpu_plan("pallas", 6_000_000, 8, 28)
+    assert huge._should_use_gpu_1wave_hessian(jnp.float32) is False
+    assert huge._should_use_gpu_1wave_hessian(jnp.float64) is False
+    # Hybrid Star-Chord + pallas remainder falls through to the tangent guard as well.
+    hybrid = _mock_gpu_plan("star_chord+pallas", 237_336, 8, 28)
+    assert hybrid._should_use_gpu_1wave_hessian(jnp.float32) is True
+    # xla delegates to _should_use_gpu_1wave(1, dt).
+    xla_plan = _mock_gpu_plan("xla", 1_001, 5, 10, m_irr=311)
+    for dt in (jnp.float64, jnp.float32):
+        assert (
+            xla_plan._should_use_gpu_1wave_hessian(dt)
+            is xla_plan._should_use_gpu_1wave(1, dt)
+        )
+    # Plan without 1-wave arrays (e.g. CPU or M > 400k) -> False whatever the backend.
+    no_1wave = PolynomialDescriptor.from_flat(*_flat_form(generate((3, 2), 4)))._plan
+    no_1wave._gpu_1wave_E_u8 = None
+    for backend in ("star_chord", "pallas", "xla"):
+        no_1wave.chosen_irred_backend = backend
+        assert no_1wave._should_use_gpu_1wave_hessian(jnp.float64) is False
+        assert no_1wave._should_use_gpu_1wave_hessian(jnp.float32) is False
+
+
+@pytest.mark.parametrize("kernel", ["morse", "reciprocal"])
+@pytest.mark.parametrize(
+    "atom_counts,degree", [((3, 2), 4), ((2, 1, 1, 1, 1, 1, 1), 2)], ids=["D_le_3N", "D_gt_3N"]
+)
+def test_gpu_1wave_hessian_numerical_parity(kernel, atom_counts, degree):
+    """B = 1 Hessian on the simulated 1-wave path matches the pure-LAX Hessian for both models.
+
+    ``(3, 2)`` has N = 5, D = 10 <= 3N (Jacobian-projection branch of
+    ``energy_forces_and_hessian_from_u_1wave``).  ``(2, 1, 1, 1, 1, 1, 1)`` has N = 8, D = 28 > 3N,
+    the generic ``jax.hessian`` branch used by ``a5b2c_full_d5`` (D = 28 > 24) and ``benzene``
+    (D = 66 > 36).
+    """
+    rng = np.random.default_rng(777)
+    B, s = _flat_form(generate(atom_counts, degree))
+    n_atoms = sum(atom_counts)
+    xyz_np = rng.uniform(0.9, 2.2, (4, n_atoms, 3))
+    with jax.default_matmul_precision("highest"):
+        for dt in (jnp.float64, jnp.float32):
+            desc = PolynomialDescriptor.from_flat(
+                B, s, alpha=1.2, decay_kernel=kernel, dtype=dt
+            )
+            plan = desc._plan
+            xyz = jnp.asarray(xyz_np[0]).astype(dt)
+            xb = jnp.asarray(xyz_np).astype(dt)
+            coeffs = jnp.asarray(rng.normal(0, 0.2, desc.feature_dim)).astype(dt)
+            lin = PolynomialLinearModel(desc, coeffs=coeffs)
+            nn = PolynomialNeuralNetwork(desc, [8], key=jax.random.PRNGKey(6))
+            nn = nn.update_scaler(jax.vmap(desc)(xb), jnp.linspace(-1.0, 1.0, 4).astype(dt))
+
+            # Independent flat-basis reference energies (no plan readout involved).
+            def lin_e(x):
+                return jnp.dot(_flat_eval_jax(B, s, x, alpha=1.2, kernel=kernel), coeffs)
+
+            def nn_e(x):
+                feats = _flat_eval_jax(B, s, x, alpha=1.2, kernel=kernel)
+                return nn.scaler.unscale_V(nn.layers(nn.scaler.rescale_p(feats[1:]))[0])
+
+            n_dof = 3 * n_atoms
+            h_lin_ref = jax.hessian(lin_e)(xyz).reshape(n_dof, n_dof)
+            h_nn_ref = jax.hessian(nn_e)(xyz).reshape(n_dof, n_dof)
+
+            plan._gpu_1wave_E_u8 = jnp.asarray(B, dtype=jnp.uint8)
+            plan._gpu_1wave_seg = jnp.asarray(s, dtype=jnp.int32)
+            plan._gpu_1wave_E_dtype = None
+            assert plan._should_use_gpu_1wave_hessian(dt) is True
+            try:
+                h_lin = lin.get_hessian(xyz)
+                h_nn = nn.get_hessian(xyz)
+            finally:
+                plan._gpu_1wave_E_u8 = None
+                plan._gpu_1wave_seg = None
+
+            tol = 1e-13 if dt == jnp.float64 else 1e-4
+            assert np.asarray(h_lin).shape == (n_dof, n_dof)
+            np.testing.assert_allclose(
+                np.asarray(h_lin), np.asarray(h_lin_ref), rtol=tol, atol=tol
+            )
+            np.testing.assert_allclose(
+                np.asarray(h_nn), np.asarray(h_nn_ref), rtol=tol, atol=tol
+            )
+
+
+@pytest.mark.skipif(not os.path.exists(_ETHANOL_NPZ), reason="ethanol_d4k4.npz basis not available")
+def test_lazy_star_chord_hessian_ethanol():
+    """Bases with 1_024 <= M_irr < 20_000 compile Star-Chord lazily on first pure-LAX use."""
+    desc = PolynomialDescriptor.from_file(_ETHANOL_NPZ)
+    plan = desc._plan
+    expected_backend = "pallas" if plan.platform == "gpu" else "cpu_scan"
+    # Zero eager Init overhead: nothing is compiled until a Hessian / jacfwd / ONNX call asks.
+    assert plan.chosen_irred_backend == expected_backend
+    assert plan.star_chord_plan is None
+    assert plan._eval_irred_pure_fn_cache is None
+    assert plan.m_irr_total == 4_686
+
+    rng = np.random.default_rng(808)
+    xyz_np = rng.uniform(1.0, 2.0, (4, plan.num_atoms, 3))
+    xyz = jnp.asarray(xyz_np[0])
+    coeffs = jnp.asarray(rng.normal(0.0, 0.2, desc.feature_dim))
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    nn = PolynomialNeuralNetwork(desc, [8], key=jax.random.PRNGKey(9))
+    nn = nn.update_scaler(jax.vmap(desc)(jnp.asarray(xyz_np)), jnp.linspace(-1.0, 1.0, 4))
+
+    B, s = plan.raw_flat_u8, np.repeat(np.arange(plan.raw_orbit_len.size), plan.raw_orbit_len)
+    n_dof = 3 * plan.num_atoms
+
+    def lin_e(x):
+        return jnp.dot(_flat_eval_jax(B, s, x, alpha=desc.alpha), coeffs)
+
+    def nn_e(x):
+        feats = _flat_eval_jax(B, s, x, alpha=desc.alpha)
+        return nn.scaler.unscale_V(nn.layers(nn.scaler.rescale_p(feats[1:]))[0])
+
+    # 1e-12 is the round-off floor of the flat reference on this basis: the previous
+    # chunked-scan evaluator deviates from it by the same amount.
+    h_lin = lin.get_hessian(xyz)
+    if plan.platform != "gpu":
+        assert plan._eval_irred_pure_fn_cache is not None
+    else:
+        # On GPU, B=1 Hessian takes the 1-wave fast path; also verify lazy Star-Chord pure-LAX.
+        pure_fn = plan.eval_irred_pure_fn
+        assert pure_fn is not None and plan._eval_irred_pure_fn_cache is pure_fn
+        y = plan.coords_to_y(xyz)
+        np.testing.assert_allclose(
+            np.asarray(plan.eval_y(y, pure_lax=True)),
+            np.asarray(_flat_eval_jax(B, s, xyz, alpha=desc.alpha)),
+            rtol=1e-12, atol=1e-12,
+        )
+    np.testing.assert_allclose(
+        np.asarray(h_lin), np.asarray(jax.hessian(lin_e)(xyz).reshape(n_dof, n_dof)),
+        rtol=1e-12, atol=1e-12,
+    )
+
+    h_nn = nn.get_hessian(xyz)
+    np.testing.assert_allclose(
+        np.asarray(h_nn), np.asarray(jax.hessian(nn_e)(xyz).reshape(n_dof, n_dof)),
+        rtol=1e-12, atol=1e-12,
+    )
+    # The lazy compile only fills the pure-LAX cache; the Init-time backend label is unchanged.
+    assert plan.chosen_irred_backend == expected_backend
+    assert plan.star_chord_plan is None
+
+
+def test_eval_irred_pure_fn_eager_hybrid_branch(monkeypatch):
+    """An eager ``star_chord+<fallback>`` plan (sc_fn already set) builds its pure-LAX remainder
+    on first use instead of raising, and the stitched evaluator is exact."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    seeds = _s5_s3_all_six_families_seeds() + [
+        # K4 tetrahedron: rejected by the Star-Chord compiler, so it lands in the remainder.
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
+    ]
+    B, s = _block_group_flat((5, 3), seeds)
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
+    plan = desc._plan
+    assert plan.chosen_irred_backend.startswith("star_chord+")
+    sc = plan.star_chord_plan
+    assert sc is not None and sc.n_rem >= 1
+    # Force the deferred eager-hybrid path (sc_fn already set, rem_pure built lazily).
+    if plan._irr_pure_build_args is None:
+        n_orb = int(s.max()) + 1
+        orb_lens_all = np.bincount(s, minlength=n_orb).astype(np.int32)
+        offs_all = np.zeros(n_orb + 1, dtype=np.int64)
+        np.cumsum(orb_lens_all, out=offs_all[1:])
+        irr_slices = [B[offs_all[k] : offs_all[k + 1]] for k in range(n_orb) if int(B[offs_all[k]].sum()) >= 2]
+        irr_lens = np.array([sl.shape[0] for sl in irr_slices], dtype=np.int32)
+        irr_exps = np.vstack(irr_slices)
+        rem_exps = irr_exps[sc.rem_rows]
+        rem_lens = irr_lens[sc.rem_slots]
+        rem_max_d = max(1, int(rem_exps.sum(axis=1).max()))
+        plan._eval_irred_pure_fn_cache = None
+        plan._irr_pure_build_args = (
+            "cpu_scan",
+            (rem_exps, rem_lens, rem_max_d, int(rem_lens.sum())),
+            sc.eval_fn,
+            jnp.asarray(sc.stitch_perm, dtype=jnp.int32),
+        )
+
+    args = plan._irr_pure_build_args
+    assert args is not None and args[2] is not None  # eager hybrid arrives with sc_fn already set
+    assert plan._eval_irred_pure_fn_cache is None
+
+    rem_backend, (exps_u8, orb_lens, max_deg, m_tot), sc_fn, stitch_j = args
+    assert rem_backend in ("cpu_scan", "pallas") and m_tot == int(orb_lens.sum()) == exps_u8.shape[0]
+    pure = plan.eval_irred_pure_fn
+    assert pure is not None and pure is plan.eval_irred_pure_fn  # built once, then cached
+    assert plan._eval_irred_pure_fn_cache is pure
+
+    # Reference in irreducible-orbit order: Star-Chord slots, then remainder slots, then the
+    # plan's own stitch permutation puts everything back into the plan's orbit order.
+    rng = np.random.default_rng(818)
+    y = jnp.asarray(rng.uniform(0.3, 0.9, B.shape[1]))
+    offs = np.zeros(orb_lens.size + 1, dtype=np.int64)
+    np.cumsum(orb_lens, out=offs[1:])
+    logy = np.log(np.asarray(y, dtype=np.float64))
+    rem_ref = np.array(
+        [
+            np.exp(exps_u8[offs[k] : offs[k + 1]].astype(np.float64) @ logy).sum()
+            for k in range(orb_lens.size)
+        ]
+    )
+    ref = np.asarray(jnp.concatenate([sc_fn(y), jnp.asarray(rem_ref)], axis=-1))[np.asarray(stitch_j)]
+    np.testing.assert_allclose(np.asarray(pure(y)), ref, rtol=1e-12, atol=1e-12)
+
+    # Downstream: the stitched evaluator drives an exact linear Hessian.
+    coeffs = jnp.asarray(rng.normal(0.0, 0.15, desc.feature_dim))
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    xyz = jnp.asarray(rng.uniform(0.9, 2.6, (8, 3)))
+    h_ref = jax.hessian(
+        lambda x: jnp.dot(_flat_eval_jax(B, s, x, alpha=1.2), coeffs)
+    )(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(lin.get_hessian(xyz)), np.asarray(h_ref), rtol=1e-12, atol=1e-12)
+
+
+
+def test_pure_lax_chunked_irred_flat_small_basis(monkeypatch):
+    """For 0 < M <= 32_768 the pure-LAX evaluator is scan-free (flat gather-product + sorted
+    segment_sum) and matches the chunked scan on value / grad / Hessian, including y = 0."""
+    from jaxpip.descriptor import _plan as plan_mod
+
+    rng = np.random.default_rng(909)
+    B, s = _flat_form(generate((4, 2), 4))
+    # Drop the constant orbit: every remaining orbit depends on y, so y = 0 is a real edge
+    # case (all degree >= 2 monomials are exactly 0 and only degree-1 monomials survive).
+    keep = s != 0
+    B, s = B[keep], s[keep] - 1
+    n_orb = int(s.max()) + 1
+    orb_lens = np.bincount(s, minlength=n_orb).astype(np.int32)
+    max_deg = int(B.sum(axis=1).max())
+    assert 0 < B.shape[0] <= 32_768
+
+    flat_fn = build_pure_lax_chunked_irred(B, orb_lens, max_deg, jnp.float64)
+    zero = jnp.zeros(B.shape[1])
+    flat_prims = [e.primitive.name for e in jax.make_jaxpr(flat_fn)(zero).jaxpr.eqns]
+    assert "scan" not in flat_prims and "scatter-add" in flat_prims
+
+    # The same basis forced down the chunked lax.scan branch kept for M > 32_768.
+    monkeypatch.setattr(plan_mod, "_PURE_LAX_FLAT_MAX_MONOS", 0)
+    scan_fn = build_pure_lax_chunked_irred(B, orb_lens, max_deg, jnp.float64)
+    monkeypatch.undo()
+    scan_prims = [e.primitive.name for e in jax.make_jaxpr(scan_fn)(zero).jaxpr.eqns]
+    assert scan_prims.count("scan") == 1
+
+    def ref_np(y):
+        # Direct exponentiation (no logarithms), so y = 0 is exact.
+        y = np.asarray(y, dtype=np.float64)
+        mono = np.ones(B.shape[0])
+        for d in range(B.shape[1]):
+            mono = mono * np.power(y[d], B[:, d])
+        return np.bincount(s, weights=mono, minlength=n_orb)
+
+    w = jnp.asarray(rng.normal(0.0, 1.0, n_orb))
+    for y in (jnp.asarray(rng.uniform(0.3, 0.9, B.shape[1])), zero):
+        got = np.asarray(flat_fn(y))
+        np.testing.assert_allclose(got, ref_np(y), rtol=1e-14, atol=1e-15)
+        np.testing.assert_allclose(got, np.asarray(scan_fn(y)), rtol=1e-14, atol=1e-15)
+        np.testing.assert_allclose(
+            np.asarray(jax.jacfwd(flat_fn)(y)), np.asarray(jax.jacfwd(scan_fn)(y)), rtol=1e-13, atol=1e-15
+        )
+        g_flat = jax.grad(lambda v: jnp.dot(flat_fn(v), w))(y)
+        g_scan = jax.grad(lambda v: jnp.dot(scan_fn(v), w))(y)
+        np.testing.assert_allclose(np.asarray(g_flat), np.asarray(g_scan), rtol=1e-13, atol=1e-15)
+        h_flat = jax.hessian(lambda v: jnp.dot(flat_fn(v), w))(y)
+        h_scan = jax.hessian(lambda v: jnp.dot(scan_fn(v), w))(y)
+        np.testing.assert_allclose(np.asarray(h_flat), np.asarray(h_scan), rtol=1e-13, atol=1e-14)
+    # y = 0: only the degree-1 part of each orbit survives and the Hessian is finite.
+    np.testing.assert_array_equal(np.asarray(flat_fn(zero)), ref_np(zero))
+    assert np.all(np.isfinite(np.asarray(jax.hessian(lambda v: jnp.dot(flat_fn(v), w))(zero))))
+
+    # Batched leading axes (as produced by vmap / jax.hessian) are reduced along the last axis.
+    xb = jnp.asarray(rng.uniform(0.3, 0.9, (5, B.shape[1])))
+    np.testing.assert_allclose(
+        np.asarray(jax.vmap(flat_fn)(xb)), np.asarray(jax.vmap(scan_fn)(xb)), rtol=1e-14, atol=1e-15
+    )
+    np.testing.assert_allclose(
+        np.asarray(jax.jacfwd(flat_fn)(xb)), np.asarray(jax.jacfwd(scan_fn)(xb)), rtol=1e-13, atol=1e-15
+    )
+
+    # m_total == 0 is safe.
+    fn0 = build_pure_lax_chunked_irred(
+        np.zeros((0, B.shape[1]), dtype=np.uint8), np.zeros(0, dtype=np.int32), 0, jnp.float64
+    )
+    assert np.asarray(fn0(zero)).shape == (0,)
+    # M > 32_768 still takes the chunked scan and stays exact.
+    n_big = 32_769
+    exps_big = np.zeros((n_big, 2), dtype=np.uint8)
+    exps_big[:, 0] = 1
+    big_fn = build_pure_lax_chunked_irred(
+        exps_big, np.array([n_big], dtype=np.int32), 1, jnp.float64
+    )
+    big_prims = [e.primitive.name for e in jax.make_jaxpr(big_fn)(jnp.zeros(2)).jaxpr.eqns]
+    assert big_prims.count("scan") == 1
+    np.testing.assert_allclose(
+        np.asarray(big_fn(jnp.asarray([0.5, 0.7]))), np.array([n_big * 0.5]), rtol=1e-14
+    )

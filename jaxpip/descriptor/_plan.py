@@ -596,6 +596,9 @@ def build_xla_scatter_free_irred(
     return eval_orbits
 
 
+_PURE_LAX_FLAT_MAX_MONOS: int = 32_768
+
+
 def build_pure_lax_chunked_irred(
     exps_u8: np.ndarray,
     orb_lens: np.ndarray,
@@ -604,10 +607,38 @@ def build_pure_lax_chunked_irred(
     chunk_m: int = 4096,
 ) -> Callable[[jax.Array], jax.Array]:
     """Pure-LAX chunked scan fallback for higher-order AD (Hessian/jacfwd) and ONNX export
-    on massive bases (> 8192 irreducible monomials) without allocating (B, M_irr)."""
+    on massive bases (> 8192 irreducible monomials) without allocating (B, M_irr).
+
+    Bases with at most ``_PURE_LAX_FLAT_MAX_MONOS`` monomials skip the ``lax.scan`` chunk
+    loop, the chunk padding and the unsorted ``segment_sum``: one flat gather-product and a
+    sorted ``segment_sum`` (``flat_seg`` is non-decreasing by construction)."""
     m_total = int(exps_u8.shape[0])
     n_orb = int(orb_lens.size)
     max_deg = max(1, int(max_deg))
+
+    if 0 < m_total <= _PURE_LAX_FLAT_MAX_MONOS:
+        flat_fac = jnp.asarray(_extract_factors_fast(exps_u8, max_deg), dtype=jnp.int32)
+        flat_seg = jnp.asarray(
+            np.repeat(np.arange(n_orb, dtype=np.int32), orb_lens), dtype=jnp.int32
+        )
+
+        def eval_flat(y: jax.Array) -> jax.Array:
+            dt = y.dtype
+            batch_shape = y.shape[:-1]
+            y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+            m = y_pad[..., flat_fac[0]]
+            for c in range(1, max_deg):
+                m = m * y_pad[..., flat_fac[c]]
+            out_front = jax.ops.segment_sum(
+                jnp.moveaxis(m, -1, 0),
+                flat_seg,
+                num_segments=n_orb,
+                indices_are_sorted=True,
+            )
+            return jnp.moveaxis(out_front, 0, -1)
+
+        return eval_flat
+
     n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
     pad_m = n_chunks * chunk_m
 
@@ -976,6 +1007,7 @@ class CompiledBasisPlan:
     """Algebraic Invariant-Ring + Adaptive Star-Chord/Pallas/XLA/SIMD-Scan Execution Engine."""
 
     _STAR_CHORD_MIN_MONOS: int = 20_000
+    _PURE_LAX_STAR_CHORD_MIN_MONOS: int = 1_024
     _GPU_STAR_CHORD_MIN_BATCH: int = 64
 
     def __init__(
@@ -1176,6 +1208,9 @@ class CompiledBasisPlan:
             mono_degs = raw_mono_degs
 
         self.num_poly = num_poly
+        # Deduplicated basis kept for the lazy Star-Chord compile in eval_irred_pure_fn.
+        self._dedup_flat_u8 = flat_u8
+        self._dedup_orbit_len = orbit_len
         orbit_deg = (
             mono_degs[orb_offsets[:-1]].astype(np.int32)
             if num_poly
@@ -1610,14 +1645,49 @@ class CompiledBasisPlan:
             rem_backend, (exps_u8, orb_lens, max_deg, m_tot), sc_fn, stitch_j = (
                 self._irr_pure_build_args
             )
-            if rem_backend == "pallas" and m_tot <= 8192:
-                rem_pure = build_xla_scatter_free_irred(
-                    exps_u8, orb_lens, max_deg, self.dtype
+
+            def _build_rem_pure(
+                rem_b: str, rem_exps: np.ndarray, rem_lens: np.ndarray, rem_max_d: int
+            ) -> Callable[[jax.Array], jax.Array]:
+                rem_m = int(rem_lens.sum())
+                if rem_b == "pallas" and rem_m <= 8192:
+                    return build_xla_scatter_free_irred(
+                        rem_exps, rem_lens, rem_max_d, self.dtype
+                    )
+                return build_pure_lax_chunked_irred(
+                    rem_exps, rem_lens, rem_max_d, self.dtype
                 )
-            else:
-                rem_pure = build_pure_lax_chunked_irred(
-                    exps_u8, orb_lens, max_deg, self.dtype
+
+            # None until a remainder evaluator is built; an eager hybrid arrives with sc_fn set.
+            rem_pure = None
+            if sc_fn is None and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS):
+                # Small CPU / non-Star-Chord bases skip the eager compile at __init__ but
+                # still gain pure 2D BLAS contractions for Hessian / jacfwd / ONNX.
+                lazy_sc = compile_star_chord_irred(
+                    self._dedup_flat_u8,
+                    self._dedup_orbit_len,
+                    exps_u8,
+                    orb_lens,
+                    dtype=self.dtype,
                 )
+                if lazy_sc is not None and lazy_sc.n_rem == 0:
+                    self._eval_irred_pure_fn_cache = lazy_sc.eval_fn
+                    return self._eval_irred_pure_fn_cache
+                if (
+                    lazy_sc is not None
+                    and lazy_sc.n_rem > 0
+                    and lazy_sc.saved_monos
+                    >= max(int(self._PURE_LAX_STAR_CHORD_MIN_MONOS), m_tot // 2)
+                ):
+                    rem_exps = exps_u8[lazy_sc.rem_rows]
+                    rem_lens = orb_lens[lazy_sc.rem_slots]
+                    rem_max_d = max(1, int(rem_exps.sum(axis=1).max()))
+                    rem_pure = _build_rem_pure(rem_backend, rem_exps, rem_lens, rem_max_d)
+                    sc_fn = lazy_sc.eval_fn
+                    stitch_j = jnp.asarray(lazy_sc.stitch_perm, dtype=jnp.int32)
+
+            if rem_pure is None:
+                rem_pure = _build_rem_pure(rem_backend, exps_u8, orb_lens, max_deg)
             if sc_fn is not None:
                 def _stitched_pure(y: jax.Array) -> jax.Array:
                     return jnp.concatenate([sc_fn(y), rem_pure(y)], axis=-1)[..., stitch_j]
@@ -1668,6 +1738,26 @@ class CompiledBasisPlan:
         if low_compression:
             return m <= 25_000 and batch_size * m < 1_000_000
         return len(self.compiled_steps) > 0 and batch_size * m < 1_000_000
+
+    def _should_use_gpu_1wave_hessian(self, dt: Any) -> bool:
+        """Return True when the B = 1 analytical Hessian is fastest on the 1-wave path.
+
+        Routing only; ``Init`` / ``Desc`` / ``E`` / ``E+F`` keep using
+        ``_should_use_gpu_1wave`` / ``_should_use_gpu_1wave_desc``.
+        """
+        if self._gpu_1wave_E_u8 is None:
+            return False
+        m = self.basis_info.num_flat_mono
+        n_cols = min(3 * self.num_atoms, self.num_dist)
+        is_f32 = jnp.dtype(dt) == jnp.float32
+        if self.chosen_irred_backend == "star_chord":
+            # A single small FP32 GEMM beats ~30 Star-Chord launches; FP64 and
+            # large bases keep the Star-Chord win.
+            return is_f32 and n_cols * m * self.num_dist <= 500_000_000
+        if self.chosen_irred_backend == "xla":
+            return self._should_use_gpu_1wave(1, dt)
+        # Pallas / hybrid backends would otherwise run lax.scan under jax.hessian.
+        return n_cols * m * (4 if is_f32 else 8) <= 512_000_000
 
     def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:
         """Return True when small-batch GPU descriptor evaluation beats Pallas launch latency."""

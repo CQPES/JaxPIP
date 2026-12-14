@@ -325,7 +325,7 @@ class PolynomialNeuralNetwork(eqx.Module):
             V, f = self.get_energy_and_forces(xyz)
             H = jax.hessian(self.get_energy)(xyz).reshape((3 * xyz.shape[0],) * 2)
             return V, f, H
-        if plan._should_use_gpu_1wave(1, xyz.dtype):
+        if plan._should_use_gpu_1wave_hessian(xyz.dtype):
             return plan.energy_forces_and_hessian_from_u_1wave(
                 xyz, self._energy_from_u_1wave
             )

@@ -1675,59 +1675,60 @@ class CompiledBasisPlan:
     def eval_irred_pure_fn(self) -> Optional[Callable[[jax.Array], jax.Array]]:
         """Lazily built pure-LAX irreducible evaluator for Hessian / jacfwd / ONNX export."""
         if self._eval_irred_pure_fn_cache is None and self._irr_pure_build_args is not None:
-            rem_backend, (exps_u8, orb_lens, max_deg, m_tot), sc_fn, stitch_j = (
-                self._irr_pure_build_args
-            )
+            with jax.ensure_compile_time_eval():
+                rem_backend, (exps_u8, orb_lens, max_deg, m_tot), sc_fn, stitch_j = (
+                    self._irr_pure_build_args
+                )
 
-            def _build_rem_pure(
-                rem_b: str, rem_exps: np.ndarray, rem_lens: np.ndarray, rem_max_d: int
-            ) -> Callable[[jax.Array], jax.Array]:
-                rem_m = int(rem_lens.sum())
-                if rem_b == "pallas" and rem_m <= 8192:
-                    return build_xla_scatter_free_irred(
+                def _build_rem_pure(
+                    rem_b: str, rem_exps: np.ndarray, rem_lens: np.ndarray, rem_max_d: int
+                ) -> Callable[[jax.Array], jax.Array]:
+                    rem_m = int(rem_lens.sum())
+                    if rem_b == "pallas" and rem_m <= 8192:
+                        return build_xla_scatter_free_irred(
+                            rem_exps, rem_lens, rem_max_d, self.dtype
+                        )
+                    return build_pure_lax_chunked_irred(
                         rem_exps, rem_lens, rem_max_d, self.dtype
                     )
-                return build_pure_lax_chunked_irred(
-                    rem_exps, rem_lens, rem_max_d, self.dtype
-                )
 
-            # None until a remainder evaluator is built; an eager hybrid arrives with sc_fn set.
-            rem_pure = None
-            if sc_fn is None and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS):
-                # Small CPU / non-Star-Chord bases skip the eager compile at __init__ but
-                # still gain pure 2D BLAS contractions for Hessian / jacfwd / ONNX.
-                lazy_sc = compile_star_chord_irred(
-                    self._dedup_flat_u8,
-                    self._dedup_orbit_len,
-                    exps_u8,
-                    orb_lens,
-                    dtype=self.dtype,
-                )
-                if lazy_sc is not None and lazy_sc.n_rem == 0:
-                    self._eval_irred_pure_fn_cache = lazy_sc.eval_fn
-                    return self._eval_irred_pure_fn_cache
-                if (
-                    lazy_sc is not None
-                    and lazy_sc.n_rem > 0
-                    and lazy_sc.saved_monos
-                    >= max(int(self._PURE_LAX_STAR_CHORD_MIN_MONOS), m_tot // 2)
-                ):
-                    rem_exps = exps_u8[lazy_sc.rem_rows]
-                    rem_lens = orb_lens[lazy_sc.rem_slots]
-                    rem_max_d = max(1, int(rem_exps.sum(axis=1).max()))
-                    rem_pure = _build_rem_pure(rem_backend, rem_exps, rem_lens, rem_max_d)
-                    sc_fn = lazy_sc.eval_fn
-                    stitch_j = jnp.asarray(lazy_sc.stitch_perm, dtype=jnp.int32)
+                # None until a remainder evaluator is built; an eager hybrid arrives with sc_fn set.
+                rem_pure = None
+                if sc_fn is None and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS):
+                    # Small CPU / non-Star-Chord bases skip the eager compile at __init__ but
+                    # still gain pure 2D BLAS contractions for Hessian / jacfwd / ONNX.
+                    lazy_sc = compile_star_chord_irred(
+                        self._dedup_flat_u8,
+                        self._dedup_orbit_len,
+                        exps_u8,
+                        orb_lens,
+                        dtype=self.dtype,
+                    )
+                    if lazy_sc is not None and lazy_sc.n_rem == 0:
+                        self._eval_irred_pure_fn_cache = lazy_sc.eval_fn
+                        return self._eval_irred_pure_fn_cache
+                    if (
+                        lazy_sc is not None
+                        and lazy_sc.n_rem > 0
+                        and lazy_sc.saved_monos
+                        >= max(int(self._PURE_LAX_STAR_CHORD_MIN_MONOS), m_tot // 2)
+                    ):
+                        rem_exps = exps_u8[lazy_sc.rem_rows]
+                        rem_lens = orb_lens[lazy_sc.rem_slots]
+                        rem_max_d = max(1, int(rem_exps.sum(axis=1).max()))
+                        rem_pure = _build_rem_pure(rem_backend, rem_exps, rem_lens, rem_max_d)
+                        sc_fn = lazy_sc.eval_fn
+                        stitch_j = jnp.asarray(lazy_sc.stitch_perm, dtype=jnp.int32)
 
-            if rem_pure is None:
-                rem_pure = _build_rem_pure(rem_backend, exps_u8, orb_lens, max_deg)
-            if sc_fn is not None:
-                def _stitched_pure(y: jax.Array) -> jax.Array:
-                    return jnp.concatenate([sc_fn(y), rem_pure(y)], axis=-1)[..., stitch_j]
+                if rem_pure is None:
+                    rem_pure = _build_rem_pure(rem_backend, exps_u8, orb_lens, max_deg)
+                if sc_fn is not None:
+                    def _stitched_pure(y: jax.Array) -> jax.Array:
+                        return jnp.concatenate([sc_fn(y), rem_pure(y)], axis=-1)[..., stitch_j]
 
-                self._eval_irred_pure_fn_cache = _stitched_pure
-            else:
-                self._eval_irred_pure_fn_cache = rem_pure
+                    self._eval_irred_pure_fn_cache = _stitched_pure
+                else:
+                    self._eval_irred_pure_fn_cache = rem_pure
         return self._eval_irred_pure_fn_cache
 
     @eval_irred_pure_fn.setter

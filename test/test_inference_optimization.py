@@ -1546,3 +1546,116 @@ def test_checkpoint_basis_fingerprint_match_mismatch_legacy(tmp_path):
             np.asarray(model_l.get_energy(xyz)), np.asarray(ref.get_energy(xyz)),
             rtol=1e-13, atol=1e-13,
         )
+
+
+def test_lazy_properties_inside_jit_vmap_jacfwd_no_tracer_leak(monkeypatch):
+    """First-touch lazy pure-LAX Star-Chord / chunked / basis_matrix caches inside
+    jax.jit must never leak DynamicJaxprTracer across calls."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    # Build a fast, self-contained S6 x S4 basis with m_irr > 8192 (so CPU picks
+    # cpu_scan with deferred lazy eval_irred_pure_fn) and M < 20_000 (so eager
+    # Star-Chord is skipped at __init__, matching benzene/ethanol-class bases).
+    n = 10
+    tri, iu, ju = _pair_tri(n)
+    swaps = [(i, i + 1) for i in range(5)] + [(i, i + 1) for i in range(6, 9)]
+    col_swaps = []
+    for u, v in swaps:
+        p = np.arange(n)
+        p[u], p[v] = v, u
+        col_swaps.append(tri[p[iu], p[ju]])
+
+    def bfs_orbit(edge_map):
+        e0 = np.zeros(iu.size, dtype=np.uint8)
+        for (a, b), val in edge_map.items():
+            e0[tri[a, b]] = val
+        seen = {e0.tobytes(): e0}
+        q = [e0]
+        while q:
+            cur = q.pop()
+            for cs in col_swaps:
+                nxt = cur[cs]
+                k = nxt.tobytes()
+                if k not in seen:
+                    seen[k] = nxt
+                    q.append(nxt)
+        return np.stack(list(seen.values()), axis=0)
+
+    seeds = [
+        {},
+        {(0, 1): 1}, {(0, 6): 1}, {(6, 7): 1},
+        # 4-body paws / stars / diamonds with distinct powers (each 720-1440 rows)
+        {(0, 1): 1, (0, 2): 1, (0, 6): 1, (1, 6): 1},
+        {(0, 1): 2, (0, 2): 1, (0, 6): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 2): 2, (0, 6): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 6): 2, (1, 6): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 6): 1, (1, 6): 2},
+        {(0, 1): 1, (0, 6): 1, (0, 7): 1, (1, 6): 1},
+        {(0, 1): 2, (0, 6): 1, (0, 7): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 6): 2, (0, 7): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 6): 1, (0, 7): 2, (1, 6): 1},
+        {(0, 1): 1, (0, 6): 1, (0, 7): 1, (1, 6): 2},
+        {(0, 1): 1, (0, 2): 2, (0, 6): 1, (0, 7): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 6): 2, (0, 7): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 6): 1, (1, 2): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 6): 1, (0, 7): 1, (1, 6): 1, (6, 7): 1},
+        {(0, 1): 3, (0, 2): 1, (0, 6): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 2): 3, (0, 6): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 6): 3, (1, 6): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 6): 1, (1, 6): 3},
+        {(0, 1): 3, (0, 6): 1, (0, 7): 1, (1, 6): 1},
+        {(0, 1): 1, (0, 6): 3, (0, 7): 1, (1, 6): 1},
+    ]
+    rows, segs = [], []
+    for sid, sd in enumerate(seeds):
+        orb = bfs_orbit(sd)
+        rows.append(orb)
+        segs.append(np.full(len(orb), sid, dtype=np.int32))
+    B, s = np.vstack(rows), np.concatenate(segs)
+
+    rng = np.random.default_rng(2026)
+    x1 = jnp.asarray(rng.uniform(0.8, 2.2, (3, n, 3)), dtype=jnp.float64)
+    x2 = jnp.asarray(rng.uniform(0.8, 2.2, (3, n, 3)), dtype=jnp.float64)
+
+    # 1. Lazy Star-Chord pure-LAX path (m_tot >= _PURE_LAX_STAR_CHORD_MIN_MONOS,
+    #    but M < _STAR_CHORD_MIN_MONOS so Star-Chord is compiled lazily inside jit).
+    desc_sc = PolynomialDescriptor.from_flat(B, s, alpha=1.1, dtype=jnp.float64)
+    assert desc_sc._plan.chosen_irred_backend == "cpu_scan"
+    assert desc_sc._plan._eval_irred_pure_fn_cache is None
+    assert desc_sc._plan._irr_pure_build_args is not None
+
+    jf_sc = jax.jit(jax.vmap(jax.jacfwd(lambda x: desc_sc(x)[1:])))
+    jr_sc = jax.vmap(jax.jacrev(lambda x: desc_sc(x)[1:]))
+    with jax.checking_leaks():
+        j1 = jf_sc(x1)
+        j2 = jf_sc(x2)
+    assert desc_sc._plan._eval_irred_pure_fn_cache is not None
+    np.testing.assert_allclose(np.asarray(j1), np.asarray(jr_sc(x1)), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(j2), np.asarray(jr_sc(x2)), rtol=1e-12, atol=1e-12)
+
+    # 2. Lazy chunked pure-LAX path (m_tot below Star-Chord threshold).
+    monkeypatch.setattr(CompiledBasisPlan, "_PURE_LAX_STAR_CHORD_MIN_MONOS", 10**9)
+    desc_ch = PolynomialDescriptor.from_flat(B, s, alpha=1.1, dtype=jnp.float64)
+    assert desc_ch._plan._eval_irred_pure_fn_cache is None
+    assert desc_ch._plan._irr_pure_build_args is not None
+    jf_ch = jax.jit(jax.vmap(jax.jacfwd(lambda x: desc_ch(x)[1:])))
+    with jax.checking_leaks():
+        j1_ch = jf_ch(x1)
+        j2_ch = jf_ch(x2)
+    assert desc_ch._plan._eval_irred_pure_fn_cache is not None
+    np.testing.assert_allclose(np.asarray(j1_ch), np.asarray(j1), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(j2_ch), np.asarray(j2), rtol=1e-12, atol=1e-12)
+
+    # 3. Lazy basis_matrix and poly_seg_ids accessed first inside jax.jit.
+    desc_bm = PolynomialDescriptor.from_flat(B, s, alpha=1.1, dtype=jnp.float64)
+    assert desc_bm._basis_matrix_cache is None and desc_bm._poly_seg_ids_cache is None
+
+    @jax.jit
+    def use_lazy_arrays(v):
+        return desc_bm.basis_matrix.astype(v.dtype).sum() + desc_bm.poly_seg_ids.sum() + v
+
+    with jax.checking_leaks():
+        a1 = use_lazy_arrays(jnp.array(1.0, dtype=jnp.float64))
+        a2 = use_lazy_arrays(jnp.array(2.0, dtype=jnp.float64))
+    np.testing.assert_allclose(float(a2 - a1), 1.0, rtol=1e-14, atol=1e-14)
+

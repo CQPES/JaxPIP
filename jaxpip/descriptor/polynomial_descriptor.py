@@ -70,9 +70,10 @@ class PolynomialDescriptor:
     @property
     def basis_matrix(self) -> jax.Array:
         if self._basis_matrix_cache is None:
-            self._basis_matrix_cache = jnp.asarray(
-                self._plan.raw_flat_u8, dtype=jnp.uint8
-            )
+            with jax.ensure_compile_time_eval():
+                self._basis_matrix_cache = jnp.asarray(
+                    self._plan.raw_flat_u8, dtype=jnp.uint8
+                )
         return self._basis_matrix_cache
 
     @property
@@ -82,7 +83,8 @@ class PolynomialDescriptor:
                 np.arange(self.basis_info.num_poly, dtype=np.int32),
                 self._plan.raw_orbit_len,
             )
-            self._poly_seg_ids_cache = jnp.asarray(seg_np, dtype=jnp.int32)
+            with jax.ensure_compile_time_eval():
+                self._poly_seg_ids_cache = jnp.asarray(seg_np, dtype=jnp.int32)
         return self._poly_seg_ids_cache
 
     @property

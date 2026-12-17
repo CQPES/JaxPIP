@@ -1732,7 +1732,8 @@ def test_lazy_properties_inside_jit_vmap_jacfwd_no_tracer_leak(monkeypatch):
     # 1. Lazy Star-Chord pure-LAX path (m_tot >= _PURE_LAX_STAR_CHORD_MIN_MONOS,
     #    but M < _STAR_CHORD_MIN_MONOS so Star-Chord is compiled lazily inside jit).
     desc_sc = PolynomialDescriptor.from_flat(B, s, alpha=1.1, dtype=jnp.float64)
-    assert desc_sc._plan.chosen_irred_backend == "cpu_scan"
+    expected_backend = "pallas" if desc_sc._plan.platform == "gpu" else "cpu_scan"
+    assert desc_sc._plan.chosen_irred_backend == expected_backend
     assert desc_sc._plan._eval_irred_pure_fn_cache is None
     assert desc_sc._plan._irr_pure_build_args is not None
 

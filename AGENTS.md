@@ -37,7 +37,7 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 ### DO NOT (Strict Non-Goals)
 
 1. **No New Mandatory Dependencies**: Core runtime dependencies in `pyproject.toml` are strictly `jax`, `equinox`, and `numpy`. Keep `ase`, `jax2onnx`, `pytest`, and `chex` optional. Do not add `scipy` to runtime code.
-2. **No Basis-Family Special Flags**: Never add `is_sc_pip`, `is_fi`, or molecule-specific switches. All acceleration (deduplication, invariant ring, Star-Chord, 1-wave) must be inferred automatically from generic `(B, s)`.
+2. **No Basis-Family Special Flags**: Never add basis-family or molecule-specific switches. All acceleration (deduplication, invariant ring, Star-Chord, 1-wave) must be inferred automatically from generic `(B, s)`.
 3. **No Export-Incompatible Primitives on the Export Path**: When `is_export_or_symbolic_tracing(x)` is True, never emit `custom_vmap`, `pallas_call`, `reverse=True` `lax.scan`, dynamic-batch `lax.slice` whose VJP becomes `lax.pad`, or 2D×2D `dot_general(..., lhs_contract=(0,))` (use `_mm_hi_export_safe` for two-variable matmuls during export without `JVPTracer`).
 4. **No Floating-Point Atom-Count Recovery**: Always use `math.isqrt(1 + 8 * num_dist)`, never `int(... ** 0.5)`.
 5. **No Silent Atom Reordering**: `B` columns bind 1:1 to `np.triu_indices(N, k=1)` in the caller's atom order.

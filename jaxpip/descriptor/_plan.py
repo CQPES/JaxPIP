@@ -1527,6 +1527,11 @@ class CompiledBasisPlan:
         self.n_irr_orbits = len(irred_higher)
         self.star_chord_plan: Optional[StarChordPlan] = None
         self.m_sc_saved = 0
+        self._sc_slots_j: Optional[jax.Array] = None
+        self._rem_slots_j: Optional[jax.Array] = None
+        self._sc_rem_fn: Optional[Callable[[jax.Array], jax.Array]] = None
+        self._sc_rem_pure_fn: Optional[Callable[[jax.Array], jax.Array]] = None
+        self._sc_gpu_pallas_small: Optional[Callable[[jax.Array], jax.Array]] = None
         self._eval_irred_pure_fn_cache: Optional[Callable[[jax.Array], jax.Array]] = None
         self._irr_pure_build_args: Optional[Tuple[Any, ...]] = None
         if self.has_irred_higher:
@@ -1570,6 +1575,7 @@ class CompiledBasisPlan:
             if sc_plan is not None and sc_plan.n_rem == 0:
                 self.star_chord_plan = sc_plan
                 self.m_sc_saved = sc_plan.saved_monos
+                self._sc_slots_j = jnp.asarray(sc_plan.sc_slots, dtype=jnp.int32)
                 self.chosen_irred_backend = "star_chord"
                 self._eval_irred_pure_fn_cache = sc_plan.eval_fn
                 if (
@@ -1580,6 +1586,7 @@ class CompiledBasisPlan:
                     pallas_small = PallasOrbitEvaluator(
                         irr_exps_u8, irr_orb_lens, max_irr_deg, num_dist, dtype
                     )
+                    self._sc_gpu_pallas_small = pallas_small
                     self.eval_irred_fn = _build_gpu_adaptive_star_chord(
                         sc_plan.eval_fn,
                         pallas_small,
@@ -1594,12 +1601,16 @@ class CompiledBasisPlan:
             ):
                 self.star_chord_plan = sc_plan
                 self.m_sc_saved = sc_plan.saved_monos
+                self._sc_slots_j = jnp.asarray(sc_plan.sc_slots, dtype=jnp.int32)
+                self._rem_slots_j = jnp.asarray(sc_plan.rem_slots, dtype=jnp.int32)
                 rem_exps_u8 = irr_exps_u8[sc_plan.rem_rows]
                 rem_orb_lens = irr_orb_lens[sc_plan.rem_slots]
                 rem_max_deg = max(1, int(rem_exps_u8.sum(axis=1).max()))
                 rem_backend, rem_fn, rem_pure_fn, rem_pure_args = _build_irred_fallback(
                     rem_exps_u8, rem_orb_lens, rem_max_deg
                 )
+                self._sc_rem_fn = rem_fn
+                self._sc_rem_pure_fn = rem_pure_fn
                 stitch_j = jnp.asarray(sc_plan.stitch_perm, dtype=jnp.int32)
                 sc_fn = sc_plan.eval_fn
 
@@ -1790,6 +1801,9 @@ class CompiledBasisPlan:
                 if rem_pure is None:
                     rem_pure = _build_rem_pure(rem_backend, exps_u8, orb_lens, max_deg)
                 if sc_fn is not None:
+                    if self.star_chord_plan is not None:
+                        self._sc_rem_pure_fn = rem_pure
+
                     def _stitched_pure(y: jax.Array) -> jax.Array:
                         return jnp.concatenate([sc_fn(y), rem_pure(y)], axis=-1)[..., stitch_j]
 
@@ -1993,7 +2007,44 @@ class CompiledBasisPlan:
         else:
             A_uniq = A_raw
 
-        if self.is_pure_irred_identity or not self.compiled_steps:
+        if not self.compiled_steps:
+            sc = self.star_chord_plan
+            if sc is not None:
+                out_cols = 1 if A_uniq.ndim == 1 else A_uniq.shape[1]
+                fp32_safe = not (jnp.dtype(dt) == jnp.float32 and sc.max_abs_w > 32.0)
+                if out_cols < sc.n_sc and fp32_safe:
+                    A_run = A_uniq if self.is_pure_irred_identity else A_uniq[self.run_to_uniq]
+                    c0 = None
+                    if self.n_deg0:
+                        d0 = (
+                            self.deg0_vec.astype(dt)
+                            if self.deg0_vec.dtype != dt
+                            else self.deg0_vec
+                        )
+                        c0 = _mm_hi(d0, A_run[: self.n_deg0])
+                    A_y1 = None
+                    if self.n_deg1:
+                        w1 = (
+                            self.W_deg1.astype(dt)
+                            if self.W_deg1.dtype != dt
+                            else self.W_deg1
+                        )
+                        A_y1 = _mm_hi(
+                            w1, A_run[self.n_deg0 : self.n_deg0 + self.n_deg1]
+                        )
+                    A_irr = A_run[self.n_deg0 + self.n_deg1 :]
+                    A_sc = A_irr if sc.n_rem == 0 else A_irr[self._sc_slots_j]
+                    w_sc = (
+                        sc.readout_w.astype(dt)
+                        if sc.readout_w.dtype != dt
+                        else sc.readout_w
+                    )
+                    W_sc_eff = _mm_hi(w_sc, A_sc)
+                    A_rem = None if sc.n_rem == 0 else A_irr[self._rem_slots_j]
+                    return ("sc_folded", c0, A_y1, W_sc_eff, A_rem, A_raw)
+            return ("direct", A_raw)
+
+        if self.is_pure_irred_identity:
             return ("direct", A_raw)
 
         _, _, _, irr_run_idx, Wp_j, Wi_j = self.compiled_steps[-1]
@@ -2017,10 +2068,49 @@ class CompiledBasisPlan:
         self, y: jax.Array, prepared, pure_lax: bool = False
     ) -> jax.Array:
         dt = y.dtype
-        if prepared[0] == "direct":
+        tag = prepared[0]
+        if tag == "direct":
             a_raw = prepared[1]
             a_cast = a_raw.astype(dt) if a_raw.dtype != dt else a_raw
             return _mm_hi(self.eval_y(y, pure_lax=pure_lax), a_cast)
+        if tag == "sc_folded":
+            _, c0, A_y1, W_sc_eff, A_rem, A_raw = prepared
+            if (
+                not pure_lax
+                and self._sc_gpu_pallas_small is not None
+                and not is_export_or_symbolic_tracing(y)
+                and (
+                    y.ndim == 1
+                    or (
+                        isinstance(y.shape[0], int)
+                        and y.shape[0] < int(self._GPU_STAR_CHORD_MIN_BATCH)
+                    )
+                )
+            ):
+                a_cast = A_raw.astype(dt) if A_raw.dtype != dt else A_raw
+                return _mm_hi(self.eval_y(y, pure_lax=False), a_cast)
+            sc = self.star_chord_plan
+            feat = sc.eval_features_fn(y)
+            w_eff = W_sc_eff.astype(dt) if W_sc_eff.dtype != dt else W_sc_eff
+            out = _mm_hi(feat, w_eff)
+            if A_rem is not None:
+                if pure_lax:
+                    if self._sc_rem_pure_fn is None or (
+                        self._eval_irred_pure_fn_cache is None
+                        and self._irr_pure_build_args is not None
+                    ):
+                        _ = self.eval_irred_pure_fn
+                    rem_out = self._sc_rem_pure_fn(y)
+                else:
+                    rem_out = self._sc_rem_fn(y)
+                a_rem = A_rem.astype(dt) if A_rem.dtype != dt else A_rem
+                out = out + _mm_hi(rem_out, a_rem)
+            if A_y1 is not None:
+                a_y1 = A_y1.astype(dt) if A_y1.dtype != dt else A_y1
+                out = out + _mm_hi(y, a_y1)
+            if c0 is not None:
+                out = out + (c0.astype(dt) if c0.dtype != dt else c0)
+            return out
         _, A_pre, A_prod_top = prepared
         a_pre = A_pre.astype(dt) if A_pre.dtype != dt else A_pre
         a_top = A_prod_top.astype(dt) if A_prod_top.dtype != dt else A_prod_top

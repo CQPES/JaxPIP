@@ -862,10 +862,10 @@ def test_star_chord_hybrid_k4_fallback(monkeypatch):
 
     monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
     seeds = _s5_s3_all_six_families_seeds() + [
-        # K4 tetrahedron (4 vertices, 6 edges, degrees (3,3,3,3))
+        # K4 tetrahedron on AAAA (4 vertices, 6 edges, degrees (3,3,3,3))
         {(0, 1): 1, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
-        # 5-body star (5 vertices, 4 edges, degrees (1,1,1,1,4))
-        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (0, 4): 1},
+        # Mixed-block K4 tetrahedron on AAAB (also treewidth 3, uncompiled)
+        {(0, 1): 1, (0, 2): 1, (0, 5): 1, (1, 2): 1, (1, 5): 1, (2, 5): 1},
     ]
     B, s = _block_group_flat((5, 3), seeds)
     desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
@@ -1771,4 +1771,224 @@ def test_lazy_properties_inside_jit_vmap_jacfwd_no_tracer_leak(monkeypatch):
         a1 = use_lazy_arrays(jnp.array(1.0, dtype=jnp.float64))
         a2 = use_lazy_arrays(jnp.array(2.0, dtype=jnp.float64))
     np.testing.assert_allclose(float(a2 - a1), 1.0, rtol=1e-14, atol=1e-14)
+
+
+def _s5_s3_cavity_and_ring_seeds():
+    """Seeds over S5 x S3 covering extended stars, directed cavity bridges, 2-hop
+    arms, chord cores (C4, Bull, Banner), C5, and multi-component ring closures."""
+    return [
+        {},
+        {(0, 1): 1},
+        {(0, 5): 1},
+        {(5, 6): 1},
+        # 5-atom 4-star (S4)
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (0, 5): 1},
+        # 4-atom bridge (P4, same-block and mixed-block)
+        {(0, 1): 1, (1, 2): 1, (2, 3): 1},
+        {(0, 5): 1, (5, 1): 1, (1, 6): 1},
+        # 5-atom forked bridge (Tree5-fork)
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (3, 5): 1},
+        # 6-atom double-star bridge & 3-leaf fork
+        {(0, 1): 1, (0, 2): 1, (0, 5): 1, (5, 6): 1, (5, 7): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (0, 5): 1, (5, 6): 1},
+        # 4-cycle (C4), Bull (K3 + 2 leaves on 2 hubs), Banner (C4 + leaf)
+        {(0, 1): 1, (1, 2): 1, (2, 3): 1, (3, 0): 1},
+        {(0, 1): 1, (1, 5): 1, (5, 0): 1, (0, 2): 1, (1, 6): 1},
+        {(0, 5): 1, (5, 1): 1, (1, 6): 1, (6, 0): 1, (0, 2): 1},
+        # 5-atom 2-hop path (P5), 6-atom fork-on-path, 6-atom star-plus-path2
+        {(0, 1): 1, (1, 2): 1, (2, 3): 1, (3, 4): 1},
+        {(0, 1): 1, (0, 2): 1, (0, 5): 1, (5, 3): 1, (3, 6): 1},
+        {(0, 1): 1, (1, 5): 1, (5, 6): 1, (5, 2): 1, (2, 3): 1},
+        # 5-cycle (C5)
+        {(0, 1): 1, (1, 2): 1, (2, 3): 1, (3, 5): 1, (5, 0): 1},
+        # Incremental ring products: 2-component (K2+K2, K2+P4, P3+P3) and 3-component (3K2)
+        {(0, 1): 1, (2, 5): 1},
+        {(0, 1): 1, (2, 3): 1, (3, 5): 1, (5, 6): 1},
+        {(0, 1): 1, (1, 2): 1, (3, 5): 1, (5, 6): 1},
+        {(0, 1): 1, (2, 3): 1, (5, 6): 1},
+    ]
+
+
+@pytest.mark.parametrize("kernel", ["morse", "reciprocal"])
+def test_cavity_bridge_2hop_cycle_and_incremental_ring_exactness(kernel, monkeypatch):
+    """Extended cavity bridges, 2-hop arms, C4/C5/Bull/Banner, incremental ring
+    closure, and end-to-end contraction readout folding match flat oracles to
+    machine precision in FP64 and stay accurate in FP32."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    B, s = _block_group_flat((5, 3), _s5_s3_cavity_and_ring_seeds())
+    desc = PolynomialDescriptor.from_flat(B, s, decay_kernel=kernel, alpha=1.3, dtype=jnp.float64)
+    plan = desc._plan
+    assert plan.chosen_irred_backend == "star_chord"
+    assert plan.star_chord_plan is not None
+    assert plan.star_chord_plan.n_rem == 0
+    fams = set(plan.star_chord_plan.family_counts)
+    assert any(f.endswith("_star") for f in fams), fams
+    assert any(f.endswith("_bridge") for f in fams), fams
+    assert any(f.endswith("_chord") for f in fams), fams
+    assert any(f.endswith("_2hop") for f in fams), fams
+    assert any(f.endswith("_cycle") for f in fams), fams
+    assert any(f.startswith("ring_c2_") for f in fams), fams
+    assert any(f.startswith("ring_c3_") for f in fams), fams
+
+    rng = np.random.default_rng(707)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.5, size=(4, 8, 3)), dtype=jnp.float64)
+    xyz = xyz_b[0]
+
+    # Descriptor single, batched, and jacfwd(vmap) parity
+    ref_1 = _flat_eval_np(B, s, np.asarray(xyz), alpha=1.3, kernel=kernel)
+    ref_b = np.stack(
+        [_flat_eval_np(B, s, np.asarray(x), alpha=1.3, kernel=kernel) for x in xyz_b],
+        axis=0,
+    )
+    np.testing.assert_allclose(np.asarray(desc(xyz)), ref_1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(jax.vmap(desc)(xyz_b)), ref_b, rtol=1e-12, atol=1e-12)
+    jf = jax.jacfwd(jax.vmap(desc))(xyz_b)
+    jr = jax.vmap(jax.jacrev(desc))(xyz_b)
+    jf_diag = jnp.stack([jf[i, :, i] for i in range(4)], axis=0)
+    np.testing.assert_allclose(np.asarray(jf_diag), np.asarray(jr), rtol=1e-12, atol=1e-12)
+
+    # Contraction readout folding for Linear (E, E+F, H) and NN (E, E+F, H, param grad)
+    coeffs = jnp.asarray(rng.normal(0.0, 0.2, size=desc.feature_dim), dtype=jnp.float64)
+    assert plan.prepare_readout_weights(coeffs)[0] == "sc_folded"
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+
+    def lin_e_ref(x):
+        return jnp.dot(_flat_eval_jax(B, s, x, alpha=1.3, kernel=kernel), coeffs)
+
+    e_lin = lin.get_energy(xyz)
+    e_lin2, f_lin = lin.get_energy_and_forces(xyz)
+    h_lin = lin.get_hessian(xyz)
+    e_ref, g_ref = jax.value_and_grad(lin_e_ref)(xyz)
+    h_ref = jax.hessian(lin_e_ref)(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_lin), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(e_lin2), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_lin), np.asarray(-g_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_lin), np.asarray(h_ref), rtol=1e-12, atol=1e-12)
+
+    nn = PolynomialNeuralNetwork(desc, [8, 6], key=jax.random.PRNGKey(31))
+    nn = nn.update_scaler(
+        jax.vmap(desc)(xyz_b), jnp.linspace(-0.8, 0.8, 4, dtype=jnp.float64)
+    )
+    assert nn._prepare_first_layer_readout(jnp.float64)[0][0] == "sc_folded"
+
+    def nn_e_ref(model, x):
+        feats = _flat_eval_jax(B, s, x, alpha=1.3, kernel=kernel)
+        scaled = model.scaler.rescale_p(feats[1:])
+        return model.scaler.unscale_V(model.layers(scaled)[0])
+
+    e_nn = nn.get_energy(xyz)
+    e_nn2, f_nn = nn.get_energy_and_forces(xyz)
+    h_nn = nn.get_hessian(xyz)
+    e_nn_ref, g_nn_ref = jax.value_and_grad(lambda x: nn_e_ref(nn, x))(xyz)
+    h_nn_ref = jax.hessian(lambda x: nn_e_ref(nn, x))(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_nn), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(e_nn2), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_nn), np.asarray(-g_nn_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_nn), np.asarray(h_nn_ref), rtol=1e-12, atol=1e-12)
+
+    # Parameter gradient through folded NN readout matches direct flat reference
+    loss_got, grads_got = eqx.filter_value_and_grad(
+        lambda m: jnp.mean(jax.vmap(m.get_energy)(xyz_b) ** 2)
+    )(nn)
+    loss_ref, grads_ref = eqx.filter_value_and_grad(
+        lambda m: jnp.mean(jax.vmap(lambda x: nn_e_ref(m, x))(xyz_b) ** 2)
+    )(nn)
+    np.testing.assert_allclose(np.asarray(loss_got), np.asarray(loss_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        np.asarray(grads_got.layers.layers[0].weight),
+        np.asarray(grads_ref.layers.layers[0].weight),
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    if kernel == "morse":
+        # Precision.HIGHEST TF32 guard across desc, folded Linear E+F, folded NN E+F
+        highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+        for fn in (desc, lin.get_energy_and_forces, nn.get_energy_and_forces):
+            precs = _dot_general_precisions(jax.make_jaxpr(fn)(xyz))
+            assert precs and all(p == highest for p in precs), precs
+
+        # FP32 parity (with conditioning guard)
+        desc_f32 = PolynomialDescriptor.from_flat(
+            B, s, decay_kernel=kernel, alpha=1.3, dtype=jnp.float32
+        )
+        got_f32 = desc_f32(xyz.astype(jnp.float32))
+        assert got_f32.dtype == jnp.float32
+        np.testing.assert_allclose(
+            np.asarray(got_f32), ref_1.astype(np.float32), rtol=1e-5, atol=1e-5
+        )
+        lin_f32 = PolynomialLinearModel(desc_f32, coeffs=coeffs.astype(jnp.float32))
+        e32, f32 = lin_f32.get_energy_and_forces(xyz.astype(jnp.float32))
+        np.testing.assert_allclose(np.asarray(e32), np.asarray(e_ref), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(f32), np.asarray(-g_ref), rtol=1e-4, atol=1e-4)
+
+        # Zero tracer leaks under jit
+        jit_ef = jax.jit(jax.vmap(nn.get_energy_and_forces))
+        with jax.checking_leaks():
+            eb1, fb1 = jit_ef(xyz_b)
+            eb2, fb2 = jit_ef(xyz_b * 1.02)
+        np.testing.assert_allclose(np.asarray(eb1[0]), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
+        assert fb2.shape == xyz_b.shape
+
+
+def test_cavity_and_incremental_ring_strict_fp64_onnx(monkeypatch):
+    """Strict FP64 single & dynamic-batch ONNX export for cavity bridges, 2-hop arms,
+    C5, incremental ring layers, and folded Linear/NN readouts."""
+    try:
+        import jax2onnx
+        import onnxruntime as ort
+    except ImportError:
+        pytest.skip("jax2onnx / onnxruntime not installed")
+
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    B, s = _block_group_flat((5, 3), _s5_s3_cavity_and_ring_seeds())
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.3, dtype=jnp.float64)
+    assert desc._plan.chosen_irred_backend == "star_chord"
+    assert desc._plan.star_chord_plan.n_rem == 0
+
+    rng = np.random.default_rng(808)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.4, size=(4, 8, 3)), dtype=jnp.float64)
+    xyz = xyz_b[0]
+
+    coeffs = jnp.asarray(rng.normal(0.0, 0.2, size=desc.feature_dim), dtype=jnp.float64)
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    nn = PolynomialNeuralNetwork(desc, [8, 6], key=jax.random.PRNGKey(41))
+    nn = nn.update_scaler(
+        jax.vmap(desc)(xyz_b), jnp.linspace(-1.0, 1.0, 4, dtype=jnp.float64)
+    )
+
+    xyz_np = np.asarray(xyz, dtype=np.float64)
+    xyz_b_np = np.asarray(xyz_b, dtype=np.float64)
+    onnx_cases = [
+        (desc, [(8, 3)], [xyz_np]),
+        (jax.vmap(desc), [("B", 8, 3)], [xyz_b_np[:1], xyz_b_np]),
+        (lin.get_energy_and_forces, [(8, 3)], [xyz_np]),
+        (jax.vmap(lin.get_energy_and_forces), [("B", 8, 3)], [xyz_b_np[:1], xyz_b_np]),
+        (nn.get_energy_and_forces, [(8, 3)], [xyz_np]),
+        (jax.vmap(nn.get_energy_and_forces), [("B", 8, 3)], [xyz_b_np[:1], xyz_b_np]),
+    ]
+    for fn, inp_spec, test_xs in onnx_cases:
+        refs = [
+            tuple(np.asarray(t) for t in r) if isinstance(r, tuple) else (np.asarray(r),)
+            for r in (fn(jnp.asarray(x, dtype=jnp.float64)) for x in test_xs)
+        ]
+        proto = jax2onnx.to_onnx(
+            eqx.filter_jit(lambda x, _f=fn: _f(x)),
+            inp_spec,
+            enable_double_precision=True,
+        )
+        _assert_strict_fp64_onnx(proto)
+        sess = ort.InferenceSession(proto.SerializeToString())
+        in_name = sess.get_inputs()[0].name
+        for x_np, ref in zip(test_xs, refs):
+            out_ort = sess.run(None, {in_name: x_np})
+            assert len(out_ort) == len(ref)
+            for o, r in zip(out_ort, ref):
+                assert o.dtype == np.float64
+                np.testing.assert_allclose(o, r, rtol=1e-12, atol=1e-12)
+
 

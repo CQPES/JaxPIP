@@ -9,7 +9,7 @@ This document is the authoritative specification for JaxPIP's mathematical defin
 JaxPIP evaluates arbitrary polynomial-based permutation invariant descriptors (MSA PIPs, Fundamental Invariants (FIs), Global SC-PIPs, etc.) and derived potential energy surface (PES) models in JAX from a single, basis-agnostic data representation: an exponent matrix $B$ and segment vector $s$.
 
 Core invariants:
-1. **Basis-agnostic, data-driven**: No per-molecule code generation and no basis-family flags (`is_sc_pip`, etc.). Any valid `(B, s)` or `InvariantBasis` feeds the same descriptor, model, AD, ASE, ONNX, and C/Fortran pipeline.
+1. **Basis-agnostic, data-driven**: No per-molecule code generation and no basis-family flags. Any valid `(B, s)` or `InvariantBasis` feeds the same descriptor, model, AD, ASE, ONNX, and C/Fortran pipeline.
 2. **Exact mathematical equivalence**: Every algebraic rewrite (orbit deduplication, invariant-ring reduction, top-degree readout folding, $O(N^3)$ Hub-Spoke-Chord contraction) and every execution backend (`xla`, `star_chord`, `pallas`, `cpu_scan`, `gpu_1wave`, `pure_lax`) must match direct flat evaluation to machine precision in FP64 (zero approximation).
 3. **Stable public API & checkpoint compatibility**: Public signatures, Equinox PyTree leaf layouts, and legacy `.eqx` checkpoints remain backward-compatible.
 
@@ -41,7 +41,7 @@ Given an exponent matrix $B \in \mathbb{Z}_{\ge 0}^{M \times D}$ and segment IDs
 $$p_k(y) = \sum_{\substack{0 \le m < M \\ s_m = k}} \prod_{d=0}^{D-1} y_d^{B_{m, d}} = \sum_{\substack{0 \le m < M \\ s_m = k}} \exp\!\left((B u)_m\right), \qquad k = 0, \dots, P - 1.$$
 
 - `s = 0` is conventionally the degree-0 constant orbit (`B[0] = 0`, $p_0 \equiv 1$): `PolynomialLinearModel` uses $p_0$ as its energy offset, and `PolynomialNeuralNetwork` drops `p[0]` before scaling `p[1:]`.
-- Duplicate orbits (identical exponent multisets across distinct segment IDs, observed in some published FI bases) are allowed: the engine deduplicates internally and restores the full $P$-vector / folded weights without altering output ordering.
+- Duplicate orbits (identical exponent multisets across distinct segment IDs) are allowed: the engine deduplicates internally and restores the full $P$-vector / folded weights without altering output ordering.
 
 ---
 
@@ -117,7 +117,7 @@ On `from_file(basis_file, model_file)`:
 
 1. **Orbit deduplication**: Bucketed `(orbit_len, sum_hash)` + exact sorted-row comparison removes duplicate orbits and tracks `final_perm` / `raw_to_uniq_j`.
 2. **Invariant-ring reduction**: For homogeneous bases with `max_deg >= 2`, builds exact integer product-relation matrices $M$ using single-representative hashing + `np.bincount`, solves column-prioritized sparse Gaussian elimination (preferring longest orbits as solved targets) in pure NumPy, and accepts a degree step only if it saves at least `min_saved_monos` (default `256`) monomials and passes strict integer & weight-magnitude conditioning checks (`<= 32.0` for FP32, `<= 1e4` for FP64).
-3. **Top-degree readout folding**: For linear energy ($H_1 = 1$) and PIP-NN first-layer projection ($H_1 \ll n_{\text{sol,top}}$), folds top-degree ring weights $W_{p,\text{top}}$ and $W_{i,\text{top}}$ into readout weights outside the batch loop so top-degree solved orbits are never materialized at runtime.
+3. **Top-degree & contraction readout folding**: For linear energy ($H_1 = 1$) and PIP-NN first-layer projection ($H_1 \ll n_{\text{sol,top}}$ or $H_1 < n_{\text{sc}}$), folds top-degree ring weights ($W_{p,\text{top}}$, $W_{i,\text{top}}$) or contraction readout matrices ($W_{\text{sc}}$) directly into readout weights outside the batch loop so high-dimensional intermediate polynomial vectors are never materialized at runtime.
 
 ### 5.2 Irreducible-Orbit Backends
 
@@ -125,7 +125,7 @@ Remaining higher-degree irreducible orbits ($M_{\text{irr}}$ monomials across $N
 
 | Backend | Selection Condition | Mechanism & Characteristics |
 | :--- | :--- | :--- |
-| **`star_chord`** / **`star_chord+<rem>`** | $M_{\text{irr}} \ge 20{,}000$ and Star-Chord compiles $\ge 20{,}000$ monomials (also lazily compiled for `pure_lax` when $M_{\text{irr}} \ge 1{,}024$) | Infers atom equivalence blocks and rewrites the 6 treewidth-$\le 2$ graph families (`k2_e1`, `k3_e2`, `k3_e3`, `k4_e3`, `k4_e4`, `k4_e5`) into $O(N^3)$ spoke-sum ($S$) and two-path ($T$) 2D BLAS contractions via inclusion-exclusion (`_star_chord.py`). Every candidate orbit must pass a mandatory 2-point FP64 identity check (`rtol <= 1e-13`); rejected orbits fall back seamlessly via `stitch_perm`. |
+| **`star_chord`** / **`star_chord+<rem>`** | $M_{\text{irr}} \ge 20{,}000$ and Star-Chord compiles $\ge 20{,}000$ monomials (also lazily compiled for `pure_lax` when $M_{\text{irr}} \ge 1{,}024$) | Infers atom equivalence blocks and rewrites eligible irreducible orbits into $O(N^2)$–$O(N^3)$ 2D BLAS contractions via 1-hub arbitrary-arity stars ($S$), directed non-backtracking cavity bridges & two-hop arms ($E_{u \to v}$), two-path chord cores ($T$), and incremental injective ring-product closure (`_star_chord.py`). Every candidate orbit must pass a mandatory 2-point FP64 identity check (`rtol <= 1e-13`) plus a dtype-aware cancellation guard; rejected orbits fall back seamlessly via `stitch_perm`. |
 | **GPU adaptive `star_chord`** | GPU + Triton + pure `star_chord` + $M_{\text{irr}} > 4{,}096$ | Uses single-launch `PallasOrbitEvaluator` for small batches ($B < 64$) and $O(N^3)$ Star-Chord for $B \ge 64$. |
 | **`pallas`** | GPU + Triton + $M_{\text{irr}} > 4{,}096$ | `pl.pallas_call(..., backend="triton")` fused orbit forward (`grid[0] = N_tiles`, `grid[1] = grid_b`) + `b1_kernel` for $B=1$; backward uses 3D multi-split privatized atomics (FP64 / large $D$) or chunked zero-atomic cuBLAS SGEMM (FP32, $B \ge 32$, $M_{\text{irr}} > 32{,}768$, $D \le 96$). |
 | **`cpu_scan`** | CPU (or non-Triton) with $M_{\text{irr}} > 8{,}192$ or $M_{\text{irr}} \cdot N_{\text{irr}} > 200{,}000$ | $B = 1$: flat gather-product + sorted `segment_sum` + prefix-suffix derivatives. $B > 1$: memory-bounded `(CHUNK_M, B)` batch-last SIMD `lax.scan`; backward switches from dense BLAS GEMM to sparse prefix-suffix `segment_sum` when $D > 36 K$. |

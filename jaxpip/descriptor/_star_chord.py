@@ -322,7 +322,7 @@ class _Consts:
     __slots__ = (
         "pair_idx", "p_max", "n_blocks", "m_blk_t",
         "n_hub", "hub_cols", "h_used", "h_all_used",
-        "n_pair", "k_t", "t_plan",
+        "n_pair", "k_t", "t_plan", "t_export_plan",
         "fa_a", "fa_t1",
         "fb_a", "fb_t1", "fb_sp",
         "fc_a", "fc_t1", "fc_t2",
@@ -452,17 +452,27 @@ def _build_consts(
         for p_val, q_val, blk_c in t_keys:
             by_blk.setdefault(blk_c, {}).setdefault(q_val - 1, []).append(p_val - 1)
         t_plan = []
+        t_export_plan = []
         for blk_c, q_dict in by_blk.items():
             atoms_c = np.flatnonzero(block_of == blk_c).tolist()
             sel_c = _compact_selector(atoms_c, n_atoms)
+            col_idx = (
+                None
+                if len(atoms_c) == n_atoms and atoms_c == list(range(n_atoms))
+                else np.asarray(atoms_c, dtype=np.int32)
+            )
             n_c = len(atoms_c)
             blk_groups = []
+            export_groups = []
             for q_idx, p_list in q_dict.items():
                 g_len = len(p_list)
                 p_sel = int(p_list[0]) if g_len == 1 else _compact_selector(p_list, p_max)
                 blk_groups.append((int(q_idx), p_sel, g_len))
+                export_groups.append((int(q_idx), tuple(int(p) for p in p_list)))
             t_plan.append((sel_c, n_c, tuple(blk_groups)))
+            t_export_plan.append((col_idx, tuple(export_groups)))
         c.t_plan = tuple(t_plan)
+        c.t_export_plan = tuple(t_export_plan)
 
         if keys_a:
             c.fa_a = np.array([k[0] - 1 for k in keys_a], dtype=np.int32)
@@ -494,6 +504,7 @@ def _build_consts(
         w_parts.append(w[n_hub_rows:][p_used])
     else:
         c.t_plan = ()
+        c.t_export_plan = ()
         c.fa_a = c.fa_t1 = None
         c.fb_a = c.fb_t1 = c.fb_sp = None
         c.fc_a = c.fc_t1 = c.fc_t2 = None
@@ -507,13 +518,23 @@ def _build_consts(
     return c
 
 
-def _mm(xp, a, b, prec):
+def _mm(xp, a, b, prec, mm_fn=None):
+    if mm_fn is not None:
+        return mm_fn(a, b)
     if prec is not None:
         return xp.matmul(a, b, precision=prec)
     return xp.matmul(a, b)
 
 
-def _forward(xp, y, c: _Consts, prec=None):
+def _forward(
+    xp,
+    y,
+    c: _Consts,
+    prec=None,
+    mm_fn=None,
+    active_mm_fn=None,
+    avoid_slice: bool = False,
+):
     """Evaluate the compiled orbits for ``y`` of shape ``(..., D)`` -> ``(..., n_out)``."""
     dt = y.dtype
     shp = y.shape[:-1]
@@ -527,7 +548,7 @@ def _forward(xp, y, c: _Consts, prec=None):
 
     m_blk_t = c.m_blk_t.astype(dt) if c.m_blk_t.dtype != dt else c.m_blk_t
     if c.n_hub or c.fb_a is not None:
-        S = _mm(xp, Yp.reshape((-1, n_atoms)), m_blk_t, prec).reshape(
+        S = _mm(xp, Yp.reshape((-1, n_atoms)), m_blk_t, prec, mm_fn).reshape(
             shp + (c.p_max, n_atoms, c.n_blocks)
         )
         S_flat = xp.moveaxis(S, -1, -2).reshape(shp + (c.p_max * c.n_blocks, n_atoms))
@@ -540,25 +561,53 @@ def _forward(xp, y, c: _Consts, prec=None):
         H = S_ext[..., c.hub_cols[0], :]
         for col in c.hub_cols[1:]:
             H = H * S_ext[..., col, :]
-        h_feat = _mm(xp, H.reshape((-1, n_atoms)), m_blk_t, prec).reshape(
+        h_feat = _mm(xp, H.reshape((-1, n_atoms)), m_blk_t, prec, mm_fn).reshape(
             shp + (c.n_hub * c.n_blocks,)
         )
         feats.append(h_feat if c.h_all_used else h_feat[..., c.h_used])
 
     if c.n_pair:
         t_parts = []
-        for sel_c, n_c, blk_groups in c.t_plan:
-            Yp_c = Yp if sel_c is None else Yp[..., sel_c]  # (..., P, N, n_c)
-            for q_idx, p_sel, g_len in blk_groups:
-                R = xp.swapaxes(Yp_c[..., q_idx, :, :], -1, -2)  # (..., n_c, N)
-                if g_len == 1:
-                    L = Yp_c[..., p_sel, :, :]  # (..., N, n_c)
-                    T_g = _mm(xp, L, R, prec)[..., None, :, :]
-                else:
-                    L = Yp_c if p_sel is None else Yp_c[..., p_sel, :, :]
-                    L = L.reshape(shp + (g_len * n_atoms, n_c))
-                    T_g = _mm(xp, L, R, prec).reshape(shp + (g_len, n_atoms, n_atoms))
-                t_parts.append(T_g)
+        t_mm = active_mm_fn if active_mm_fn is not None else mm_fn
+        if avoid_slice:
+            # Export-safe path: avoid lax.slice on dynamic tensors (whose VJP is
+            # lax.pad, which breaks jax2onnx symbolic batch lowering) and route
+            # two-variable matmuls through t_mm (avoiding dot_general lhs_contract=(0,)).
+            for col_idx, export_groups in c.t_export_plan:
+                powers_c = (
+                    powers
+                    if col_idx is None
+                    else [p_mat[..., col_idx] for p_mat in powers]
+                )
+                for q_idx, p_tuple in export_groups:
+                    R = xp.swapaxes(powers_c[q_idx], -1, -2)  # (..., n_c, N)
+                    g_len = len(p_tuple)
+                    if g_len == 1:
+                        L = powers_c[p_tuple[0]]  # (..., N, n_c)
+                        T_g = _mm(xp, L, R, prec, t_mm)[..., None, :, :]
+                    else:
+                        L = xp.concatenate(
+                            [powers_c[p] for p in p_tuple], axis=-2
+                        )
+                        T_g = _mm(xp, L, R, prec, t_mm).reshape(
+                            shp + (g_len, n_atoms, n_atoms)
+                        )
+                    t_parts.append(T_g)
+        else:
+            for sel_c, n_c, blk_groups in c.t_plan:
+                Yp_c = Yp if sel_c is None else Yp[..., sel_c]  # (..., P, N, n_c)
+                for q_idx, p_sel, g_len in blk_groups:
+                    R = xp.swapaxes(Yp_c[..., q_idx, :, :], -1, -2)  # (..., n_c, N)
+                    if g_len == 1:
+                        L = Yp_c[..., p_sel, :, :]  # (..., N, n_c)
+                        T_g = _mm(xp, L, R, prec, t_mm)[..., None, :, :]
+                    else:
+                        L = Yp_c if p_sel is None else Yp_c[..., p_sel, :, :]
+                        L = L.reshape(shp + (g_len * n_atoms, n_c))
+                        T_g = _mm(xp, L, R, prec, t_mm).reshape(
+                            shp + (g_len, n_atoms, n_atoms)
+                        )
+                    t_parts.append(T_g)
         T = t_parts[0] if len(t_parts) == 1 else xp.concatenate(t_parts, axis=-3)
 
         p_parts = []
@@ -577,14 +626,14 @@ def _forward(xp, y, c: _Consts, prec=None):
             )
         terms = p_parts[0] if len(p_parts) == 1 else xp.concatenate(p_parts, axis=-3)
         pmask_t = c.pmask_t.astype(dt) if c.pmask_t.dtype != dt else c.pmask_t
-        G = _mm(xp, terms.reshape((-1, n_atoms * n_atoms)), pmask_t, prec).reshape(
-            shp + (c.n_pair * c.n_mask,)
-        )
+        G = _mm(
+            xp, terms.reshape((-1, n_atoms * n_atoms)), pmask_t, prec, mm_fn
+        ).reshape(shp + (c.n_pair * c.n_mask,))
         feats.append(G if c.p_all_used else G[..., c.p_used])
 
     feat = feats[0] if len(feats) == 1 else xp.concatenate(feats, axis=-1)
     w = c.w.astype(dt) if c.w.dtype != dt else c.w
-    return _mm(xp, feat.reshape((-1, feat.shape[-1])), w, prec).reshape(
+    return _mm(xp, feat.reshape((-1, feat.shape[-1])), w, prec, mm_fn).reshape(
         shp + (c.n_out,)
     )
 
@@ -706,10 +755,24 @@ def compile_star_chord_irred(
         val = getattr(consts, name) if hasattr(consts, name) else None
         setattr(jconsts, name, _to_jnp(val))
 
-    prec = jax.lax.Precision.HIGHEST
+    from jaxpip.descriptor._plan import (
+        _mm_hi,
+        _mm_hi_export_safe,
+        has_jvp_tracer,
+        is_export_or_symbolic_tracing,
+    )
 
     def eval_fn(y: jax.Array) -> jax.Array:
-        return _forward(jnp, y, jconsts, prec=prec)
+        if is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y):
+            return _forward(
+                jnp,
+                y,
+                jconsts,
+                mm_fn=_mm_hi,
+                active_mm_fn=_mm_hi_export_safe,
+                avoid_slice=True,
+            )
+        return _forward(jnp, y, jconsts, mm_fn=_mm_hi)
 
     return StarChordPlan(
         eval_fn=eval_fn,

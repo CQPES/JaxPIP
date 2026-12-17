@@ -173,29 +173,114 @@ def test_ase_calculator_unit_scaling_and_joint_hessian():
     np.testing.assert_allclose(hess, expected_h, rtol=1e-12, atol=1e-12)
 
 
-def test_jax2onnx_export_and_ort_parity():
-    """ONNX export (single & dynamic batch) must execute cleanly in onnxruntime."""
+def _assert_strict_fp64_onnx(proto) -> None:
+    """Assert every ONNX graph input/output is DOUBLE and no FLOAT (fp32) tensor/cast exists."""
+    import onnx
+    from onnx import TensorProto
+
+    g = proto.graph
+    assert g.input and g.output
+    for inp in g.input:
+        assert inp.type.tensor_type.elem_type == TensorProto.DOUBLE
+    for out in g.output:
+        assert out.type.tensor_type.elem_type == TensorProto.DOUBLE
+    for init in g.initializer:
+        assert init.data_type != TensorProto.FLOAT, f"fp32 initializer: {init.name}"
+    for vi in g.value_info:
+        if vi.type.HasField("tensor_type"):
+            assert (
+                vi.type.tensor_type.elem_type != TensorProto.FLOAT
+            ), f"fp32 value_info: {vi.name}"
+    for node in g.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.TENSOR:
+                assert attr.t.data_type != TensorProto.FLOAT, f"fp32 const in {node.name}"
+            elif attr.name == "to" and node.op_type == "Cast":
+                assert attr.i != TensorProto.FLOAT, f"fp32 Cast in {node.name}"
+
+
+def test_jax2onnx_export_and_ort_parity(monkeypatch):
+    """Strict FP64 ONNX export (single & dynamic batch, E & E+F) must match JAX in ORT."""
+    from jaxpip.descriptor import _plan as plan_mod
+
     jax2onnx = pytest.importorskip("jax2onnx")
     ort = pytest.importorskip("onnxruntime")
 
     basis = generate((4, 1), 4)
     desc = PolynomialDescriptor(basis, alpha=1.0, dtype=jnp.float64)
-    nn = PolynomialNeuralNetwork(desc, [16, 16], key=jax.random.PRNGKey(11))
+    desc_rec = PolynomialDescriptor(
+        basis, alpha=1.2, decay_kernel="reciprocal", dtype=jnp.float64
+    )
+    nn = PolynomialNeuralNetwork(desc, [16, 16], key=jax.random.PRNGKey(11), activation="tanh")
+    nn_isru = PolynomialNeuralNetwork(
+        desc_rec, [12, 12], key=jax.random.PRNGKey(13), activation="isru"
+    )
     lin = PolynomialLinearModel(
         desc, coeffs=jnp.linspace(-0.2, 0.2, desc.feature_dim, dtype=jnp.float64)
     )
 
-    rng = np.random.default_rng(23)
-    xb_f32 = rng.uniform(0.7, 2.3, (5, 5, 3)).astype(np.float32)
+    # Also exercise the chunked lax.scan pure-LAX export path (massive bases > 32k monos).
+    monkeypatch.setattr(plan_mod, "_PURE_LAX_FLAT_MAX_MONOS", 1)
+    monkeypatch.setattr(plan_mod.CompiledBasisPlan, "_PURE_LAX_STAR_CHORD_MIN_MONOS", 10**9)
+    b_scan = generate((3, 2), 3)
+    d_scan = PolynomialDescriptor(b_scan, alpha=1.1, dtype=jnp.float64)
+    exps_s = d_scan._plan.raw_flat_u8
+    lens_s = d_scan._plan.raw_orbit_len
+    seg_s = np.repeat(np.arange(len(lens_s), dtype=np.int32), lens_s)
+    p_scan = plan_mod.CompiledBasisPlan.from_flat(
+        exps_s, seg_s, alpha=1.1, dtype=jnp.float64, min_saved_monos=10**9
+    )
+    high_orbs = [k for k in range(len(lens_s)) if exps_s[int(lens_s[:k].sum())].sum() >= 2]
+    offs = np.concatenate([[0], np.cumsum(lens_s)])
+    irr_e = np.vstack([exps_s[offs[k] : offs[k + 1]] for k in high_orbs])
+    irr_l = np.array([lens_s[k] for k in high_orbs], dtype=np.int32)
+    p_scan.eval_irred_pure_fn = plan_mod.build_pure_lax_chunked_irred(
+        irr_e, irr_l, 3, jnp.float64, chunk_m=16
+    )
+    d_scan._plan = p_scan
+    lin_scan = PolynomialLinearModel(
+        d_scan, coeffs=jnp.linspace(-0.2, 0.2, d_scan.feature_dim, dtype=jnp.float64)
+    )
 
-    for fn in (jax.vmap(desc), jax.vmap(lin.get_energy), jax.vmap(nn.get_energy)):
+    rng = np.random.default_rng(23)
+    x1 = rng.uniform(0.7, 2.3, (5, 3)).astype(np.float64)
+    xb = rng.uniform(0.7, 2.3, (5, 5, 3)).astype(np.float64)
+
+    cases = [
+        (desc, [(5, 3)], [x1]),
+        (jax.vmap(desc), [("B", 5, 3)], [xb[:1], xb]),
+        (lin.get_energy, [(5, 3)], [x1]),
+        (lin.get_energy_and_forces, [(5, 3)], [x1]),
+        (jax.vmap(lin.get_energy), [("B", 5, 3)], [xb[:1], xb]),
+        (jax.vmap(lin.get_energy_and_forces), [("B", 5, 3)], [xb[:1], xb]),
+        (nn.get_energy, [(5, 3)], [x1]),
+        (nn.get_energy_and_forces, [(5, 3)], [x1]),
+        (jax.vmap(nn.get_energy), [("B", 5, 3)], [xb[:1], xb]),
+        (jax.vmap(nn.get_energy_and_forces), [("B", 5, 3)], [xb[:1], xb]),
+        (jax.vmap(nn_isru.get_energy_and_forces), [("B", 5, 3)], [xb[:1], xb]),
+        (lin_scan.get_energy_and_forces, [(5, 3)], [x1]),
+        (jax.vmap(lin_scan.get_energy_and_forces), [("B", 5, 3)], [xb[:1], xb]),
+    ]
+
+    for fn, inp_spec, test_xs in cases:
+        refs = [
+            tuple(np.asarray(t) for t in r) if isinstance(r, tuple) else (np.asarray(r),)
+            for r in (fn(jnp.asarray(x, dtype=jnp.float64)) for x in test_xs)
+        ]
         proto = jax2onnx.to_onnx(
-            fn, [("B", 5, 3)], input_names=["xyz"], output_names=["out"]
+            eqx.filter_jit(lambda x, _f=fn: _f(x)),
+            inp_spec,
+            enable_double_precision=True,
         )
+        _assert_strict_fp64_onnx(proto)
         sess = ort.InferenceSession(proto.SerializeToString())
-        out_ort = sess.run(["out"], {"xyz": xb_f32})[0]
-        out_jax = np.asarray(fn(jnp.asarray(xb_f32, dtype=jnp.float64)), dtype=np.float32)
-        np.testing.assert_allclose(out_ort, out_jax, rtol=1e-4, atol=1e-4)
+        in_name = sess.get_inputs()[0].name
+        for x_np, ref in zip(test_xs, refs):
+            out_ort = sess.run(None, {in_name: x_np})
+            assert len(out_ort) == len(ref)
+            for o, r in zip(out_ort, ref):
+                assert o.dtype == np.float64
+                np.testing.assert_allclose(o, r, rtol=1e-12, atol=1e-12)
 
 
 def test_descriptor_rejects_non_floating_dtype():
@@ -964,25 +1049,42 @@ def test_star_chord_ad_hessian_jacfwd_and_onnx(monkeypatch):
     np.testing.assert_allclose(np.asarray(f_nn), np.asarray(-g_nn_ref), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(np.asarray(h_nn), np.asarray(h_nn_ref), rtol=1e-12, atol=1e-12)
 
-    # Dynamic-batch ONNX export parity when jax2onnx + onnxruntime are installed.
+    # Strict FP64 single & dynamic-batch ONNX export parity (desc, Linear E+F, NN E+F).
     try:
         import jax2onnx
         import onnxruntime as ort
     except ImportError:
         return
 
-    desc_f32 = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float32)
-    assert desc_f32._plan.chosen_irred_backend == "star_chord"
-    fn = jax.vmap(desc_f32)
-    proto = jax2onnx.to_onnx(
-        fn, [("B", 8, 3)], input_names=["xyz"], output_names=["out"]
-    )
-    sess = ort.InferenceSession(proto.SerializeToString())
-    for batch in (1, 4):
-        xb_f32 = np.asarray(xyz_b[:batch], dtype=np.float32)
-        out_ort = sess.run(["out"], {"xyz": xb_f32})[0]
-        out_jax = np.asarray(fn(jnp.asarray(xb_f32, dtype=jnp.float32)))
-        np.testing.assert_allclose(out_ort, out_jax, rtol=1e-5, atol=1e-5)
+    xyz_np = np.asarray(xyz, dtype=np.float64)
+    xyz_b_np = np.asarray(xyz_b, dtype=np.float64)
+    onnx_cases = [
+        (desc, [(8, 3)], [xyz_np]),
+        (jax.vmap(desc), [("B", 8, 3)], [xyz_b_np[:1], xyz_b_np]),
+        (lin.get_energy_and_forces, [(8, 3)], [xyz_np]),
+        (jax.vmap(lin.get_energy_and_forces), [("B", 8, 3)], [xyz_b_np[:1], xyz_b_np]),
+        (nn.get_energy_and_forces, [(8, 3)], [xyz_np]),
+        (jax.vmap(nn.get_energy_and_forces), [("B", 8, 3)], [xyz_b_np[:1], xyz_b_np]),
+    ]
+    for fn, inp_spec, test_xs in onnx_cases:
+        refs = [
+            tuple(np.asarray(t) for t in r) if isinstance(r, tuple) else (np.asarray(r),)
+            for r in (fn(jnp.asarray(x, dtype=jnp.float64)) for x in test_xs)
+        ]
+        proto = jax2onnx.to_onnx(
+            eqx.filter_jit(lambda x, _f=fn: _f(x)),
+            inp_spec,
+            enable_double_precision=True,
+        )
+        _assert_strict_fp64_onnx(proto)
+        sess = ort.InferenceSession(proto.SerializeToString())
+        in_name = sess.get_inputs()[0].name
+        for x_np, ref in zip(test_xs, refs):
+            out_ort = sess.run(None, {in_name: x_np})
+            assert len(out_ort) == len(ref)
+            for o, r in zip(out_ort, ref):
+                assert o.dtype == np.float64
+                np.testing.assert_allclose(o, r, rtol=1e-12, atol=1e-12)
 
 
 def test_gpu_adaptive_star_chord_batch_dispatch(monkeypatch):
@@ -1458,6 +1560,16 @@ def test_highest_precision_dot_general_in_jaxpr():
     xla_fn = build_xla_scatter_free_irred(exps, lens, max_deg=5, dtype=jnp.float64)
     assert_all_highest(xla_fn, y)
     assert_all_highest(lambda v: jax.jvp(xla_fn, (v,), (jnp.ones_like(v),))[1], y)
+
+    # Full Linear and PIP-NN E / E+F / Hessian paths (including hidden layers & S_inc).
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    nn = PolynomialNeuralNetwork(desc, [12, 8], key=jax.random.PRNGKey(29))
+    xyz1 = xyz_b[0]
+    assert_all_highest(lin.get_energy_and_forces, xyz1)
+    assert_all_highest(lin.get_hessian, xyz1)
+    assert_all_highest(nn.get_energy, xyz1)
+    assert_all_highest(nn.get_energy_and_forces, xyz1)
+    assert_all_highest(nn.get_hessian, xyz1)
 
 
 def test_checkpoint_basis_fingerprint_match_mismatch_legacy(tmp_path):

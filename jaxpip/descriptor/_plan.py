@@ -78,6 +78,31 @@ def _mm_hi(a: jax.Array, b: jax.Array) -> jax.Array:
     return _ORIG_JNP_MATMUL(a, b, precision=jax.lax.Precision.HIGHEST)
 
 
+@jax.custom_vjp
+def _mm_hi_export_safe(a: jax.Array, b: jax.Array) -> jax.Array:
+    """HIGHEST-precision matmul whose VJP emits only standard (1, 0) contractions.
+
+    Avoids ``dot_general(..., dimension_numbers=(((0,), (0,)), ...))`` in
+    reverse-mode AD of two-variable matmuls, which ``jax2onnx``'s Gemm fast-path
+    miscompiles without ``transA=1``.
+    """
+    return _mm_hi(a, b)
+
+
+def _mm_hi_export_safe_fwd(a: jax.Array, b: jax.Array):
+    return _mm_hi(a, b), (a, b)
+
+
+def _mm_hi_export_safe_bwd(res, dz: jax.Array):
+    a, b = res
+    da = _mm_hi(dz, jnp.swapaxes(b, -1, -2))
+    db = _mm_hi(jnp.swapaxes(a, -1, -2), dz)
+    return da, db
+
+
+_mm_hi_export_safe.defvjp(_mm_hi_export_safe_fwd, _mm_hi_export_safe_bwd)
+
+
 def _select_pivots_sparse(
     M: np.ndarray,
     col_priority: np.ndarray,
@@ -387,7 +412,7 @@ class PallasOrbitEvaluator:
             for c in range(1, K):
                 m_blk = m_blk * y_pad[:, f_blk[:, c]]
             gm_blk = gp_pad[:, seg_blk] * m_blk  # (B, C)
-            return gy_acc + (gm_blk @ e_blk.astype(dt)), None
+            return gy_acc + _mm_hi(gm_blk, e_blk.astype(dt)), None
 
         gy0 = jnp.zeros((B, self.num_dist), dtype=dt)
         gy_y, _ = jax.lax.scan(
@@ -625,6 +650,7 @@ def build_pure_lax_chunked_irred(
     loop, the chunk padding and the unsorted ``segment_sum``: one flat gather-product and a
     sorted ``segment_sum`` (``flat_seg`` is non-decreasing by construction)."""
     m_total = int(exps_u8.shape[0])
+    num_dist = int(exps_u8.shape[1])
     n_orb = int(orb_lens.size)
     max_deg = max(1, int(max_deg))
 
@@ -669,7 +695,7 @@ def build_pure_lax_chunked_irred(
     seg_chunks = jnp.asarray(seg_pad.reshape(n_chunks, chunk_m), dtype=jnp.int32)
     val_chunks = jnp.asarray(valid_pad.reshape(n_chunks, chunk_m), dtype=dtype)
 
-    def eval_fn(y: jax.Array) -> jax.Array:
+    def _eval_scan_fwd_only(y: jax.Array) -> jax.Array:
         dt = y.dtype
         batch_shape = y.shape[:-1]
         y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
@@ -680,16 +706,57 @@ def build_pure_lax_chunked_irred(
             m = y_pad[..., f_blk[:, 0]] * v_cast
             for c in range(1, max_deg):
                 m = m * y_pad[..., f_blk[:, c]]
-            # Move chunk axis to front for segment_sum
-            m_front = jnp.moveaxis(m, -1, 0)
-            part_front = jax.ops.segment_sum(m_front, seg_blk, num_segments=n_orb + 1)[
-                :n_orb
-            ]
-            return acc + jnp.moveaxis(part_front, 0, -1), None
+            return acc.at[..., seg_blk].add(m), None
 
-        acc0 = jnp.zeros(batch_shape + (n_orb,), dtype=dt)
+        acc0 = jnp.zeros(batch_shape + (n_orb + 1,), dtype=dt)
         out, _ = jax.lax.scan(body, acc0, (fac_chunks, seg_chunks, val_chunks))
-        return out
+        return out[..., :n_orb]
+
+    @jax.custom_vjp
+    def _eval_scan_export(y: jax.Array) -> jax.Array:
+        return _eval_scan_fwd_only(y)
+
+    def _eval_scan_export_fwd(y: jax.Array):
+        return _eval_scan_fwd_only(y), y
+
+    def _eval_scan_export_bwd(y: jax.Array, gp: jax.Array):
+        # Forward-order scan over independent chunks so jax2onnx (which does not
+        # support reverse=True scans in VJP) can export E+F on massive bases.
+        dt = y.dtype
+        batch_shape = y.shape[:-1]
+        y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+        gp_pad = jnp.concatenate(
+            [gp, jnp.zeros(batch_shape + (1,), dtype=dt)], axis=-1
+        )
+
+        def body_bwd(gy_pad_acc, item):
+            f_blk, seg_blk, v_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            vs = [y_pad[..., f_blk[:, c]] for c in range(max_deg)]
+            prefs = [None] * max_deg
+            prefs[0] = gp_pad[..., seg_blk] * v_cast
+            for c in range(1, max_deg):
+                prefs[c] = prefs[c - 1] * vs[c - 1]
+            suff = jnp.ones(batch_shape + (chunk_m,), dtype=dt)
+            gy_acc = gy_pad_acc
+            for c in range(max_deg - 1, -1, -1):
+                contrib = prefs[c] * suff
+                gy_acc = gy_acc.at[..., f_blk[:, c]].add(contrib)
+                suff = suff * vs[c]
+            return gy_acc, None
+
+        gy0_pad = jnp.zeros(batch_shape + (num_dist + 1,), dtype=dt)
+        gy_pad, _ = jax.lax.scan(
+            body_bwd, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+        )
+        return (gy_pad[..., 1:],)
+
+    _eval_scan_export.defvjp(_eval_scan_export_fwd, _eval_scan_export_bwd)
+
+    def eval_fn(y: jax.Array) -> jax.Array:
+        if is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y):
+            return _eval_scan_export(y)
+        return _eval_scan_fwd_only(y)
 
     return eval_fn
 
@@ -836,7 +903,7 @@ def build_cpu_chunked_scan_irred(
             for c in range(1, max_deg):
                 m_T = m_T * y_pad_T[f_blk[:, c]]
             gm_T = gp_pad_T[seg_blk] * m_T
-            return gy_T_acc + (e_blk.astype(dt).T @ gm_T), None
+            return gy_T_acc + _mm_hi(e_blk.astype(dt).T, gm_T), None
 
         gy0_T = jnp.zeros((num_dist, B), dtype=dt)
         gy_y_T, _ = jax.lax.scan(
@@ -2005,7 +2072,12 @@ class CompiledBasisPlan:
                 E = self._get_gpu_1wave_E(x1.dtype)
                 c_flat = coeffs.astype(x1.dtype)[self._gpu_1wave_seg]
                 return self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(_mm_hi(E, uv)), c_flat)
+                    x1,
+                    lambda uv: jnp.dot(
+                        jnp.exp(_mm_hi(E, uv)),
+                        c_flat,
+                        precision=jax.lax.Precision.HIGHEST,
+                    ),
                 )
             prep = self.prepare_readout_weights(coeffs)
             return self.energy_and_forces(
@@ -2023,7 +2095,12 @@ class CompiledBasisPlan:
                 E = self._get_gpu_1wave_E(xb.dtype)
                 c_flat = coeffs.astype(xb.dtype)[self._gpu_1wave_seg]
                 fn1 = lambda x1: self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(_mm_hi(E, uv)), c_flat)
+                    x1,
+                    lambda uv: jnp.dot(
+                        jnp.exp(_mm_hi(E, uv)),
+                        c_flat,
+                        precision=jax.lax.Precision.HIGHEST,
+                    ),
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)
@@ -2072,7 +2149,7 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        g_xyz = s_inc @ (pair_w[:, None] * diff)
+        g_xyz = _mm_hi(s_inc, pair_w[:, None] * diff)
         return V, -g_xyz
 
     def _energy_and_forces_from_u(
@@ -2095,7 +2172,7 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        g_xyz = s_inc @ ((g_u * du_dr_over_r)[:, None] * diff)
+        g_xyz = _mm_hi(s_inc, (g_u * du_dr_over_r)[:, None] * diff)
         return V, -g_xyz
 
     def energy_forces_and_hessian_from_y(
@@ -2138,13 +2215,13 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        forces = -(s_inc @ ((g_y * dy_dr_over_r)[:, None] * diff))
+        forces = -_mm_hi(s_inc, (g_y * dy_dr_over_r)[:, None] * diff)
 
         du = dy_dr[:, None] * u_vec
         J_yx = (s_inc.T[:, :, None] * du[:, None, :]).reshape(
             self.num_dist, 3 * self.num_atoms
         )
-        H_cart = J_yx.T @ (H_y @ J_yx)
+        H_cart = _mm_hi(J_yx.T, _mm_hi(H_y, J_yx))
 
         c_iso = g_y * dy_dr_over_r
         c_aniso = g_y * (d2y_dr2 - dy_dr_over_r)
@@ -2152,9 +2229,13 @@ class CompiledBasisPlan:
         B_pair = c_iso[:, None, None] * eye3 + c_aniso[:, None, None] * (
             u_vec[:, :, None] * u_vec[:, None, :]
         )
-        geom_blocks = jnp.einsum("ad,bd,dpq->apbq", s_inc, s_inc, B_pair).reshape(
-            3 * self.num_atoms, 3 * self.num_atoms
-        )
+        geom_blocks = jnp.einsum(
+            "ad,bd,dpq->apbq",
+            s_inc,
+            s_inc,
+            B_pair,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(3 * self.num_atoms, 3 * self.num_atoms)
         return V, forces, H_cart + geom_blocks
 
     def energy_forces_and_hessian_from_u_1wave(
@@ -2198,13 +2279,13 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        forces = -(s_inc @ ((g_u * du_dr_over_r)[:, None] * diff))
+        forces = -_mm_hi(s_inc, (g_u * du_dr_over_r)[:, None] * diff)
 
         du = du_dr[:, None] * u_vec
         J_ux = (s_inc.T[:, :, None] * du[:, None, :]).reshape(
             self.num_dist, 3 * self.num_atoms
         )
-        H_cart = J_ux.T @ (H_u @ J_ux)
+        H_cart = _mm_hi(J_ux.T, _mm_hi(H_u, J_ux))
 
         c_iso = g_u * du_dr_over_r
         c_aniso = g_u * (d2u_dr2 - du_dr_over_r)
@@ -2212,7 +2293,11 @@ class CompiledBasisPlan:
         B_pair = c_iso[:, None, None] * eye3 + c_aniso[:, None, None] * (
             u_vec[:, :, None] * u_vec[:, None, :]
         )
-        geom_blocks = jnp.einsum("ad,bd,dpq->apbq", s_inc, s_inc, B_pair).reshape(
-            3 * self.num_atoms, 3 * self.num_atoms
-        )
+        geom_blocks = jnp.einsum(
+            "ad,bd,dpq->apbq",
+            s_inc,
+            s_inc,
+            B_pair,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(3 * self.num_atoms, 3 * self.num_atoms)
         return V, forces, H_cart + geom_blocks

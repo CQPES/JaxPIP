@@ -263,8 +263,8 @@ onnxsim model_ef_fp64.onnx model_ef_fp64.sim.onnx --enable-onnxruntime-optimizat
 - Export a **single-configuration** double-precision `(N, 3) -> (scalar E, (N, 3) F)` ONNX model (do not pass energy-only or batched models to the C API).
 - Include `c_api/jaxpip.h` (C/C++) or `c_api/jaxpip_mod.f90` (Fortran; null-terminate the path with `c_null_char`) and link **one** backend:
   - ONNX Runtime: `c++ -O3 -std=c++17 -I<ort-inc> main.cpp c_api/jaxpip_ort.cpp -L<ort-lib> -lonnxruntime`
-  - OpenVINO: `c++ -O3 -std=c++17 -I<ov-inc> main.cpp c_api/jaxpip_ov.cpp -L<ov-lib> -lopenvinoc`
-- Lifecycle: call `init_jaxpip_model(path)` once, `eval_jaxpip_model(coords, &n_atoms, &energy, forces)` per step (row-major `double[3 * n_atoms]`), and `finalize_jaxpip_model()` at shutdown.
+  - OpenVINO: `c++ -O3 -std=c++17 -I<ov-inc> main.cpp c_api/jaxpip_ov.cpp -L<ov-lib> -lopenvino`
+- Lifecycle (single-threaded / externally serialized): prefer `init_jaxpip_model_status(path) == JAXPIP_OK` once, `eval_jaxpip_model_status(coords, &n_atoms, &energy, forces) == JAXPIP_OK` per step (row-major `double[3 * n_atoms]`), and `finalize_jaxpip_model()` at shutdown. Legacy void wrappers (`init_jaxpip_model`, `eval_jaxpip_model`) remain supported and expose status via `jaxpip_is_initialized()`, `jaxpip_last_error_code()`, and `jaxpip_last_error_message()`.
 
 ---
 

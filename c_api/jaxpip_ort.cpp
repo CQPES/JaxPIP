@@ -14,6 +14,7 @@ static Ort::MemoryInfo* memory_info = nullptr;
 static std::string input_name;
 static std::string output_energy_name;
 static std::string output_forces_name;
+static std::string loaded_model_path;
 
 static int last_error_code = JAXPIP_OK;
 static std::string last_error_message;
@@ -49,21 +50,28 @@ static void release_ort_resources()
     input_name.clear();
     output_energy_name.clear();
     output_forces_name.clear();
+    loaded_model_path.clear();
 }
 
 extern "C" {
 
 int init_jaxpip_model_status(const char* model_path)
 {
-    if (ort_session != nullptr) {
-        clear_last_error();
-        return JAXPIP_OK;
-    }
-
     if (model_path == nullptr || model_path[0] == '\0') {
         return set_last_error(
             JAXPIP_ERR_INVALID_ARG,
             "ONNX Runtime initialization error: model_path must be a non-empty string.");
+    }
+
+    if (ort_session != nullptr) {
+        if (loaded_model_path == model_path) {
+            clear_last_error();
+            return JAXPIP_OK;
+        }
+        return set_last_error(
+            JAXPIP_ERR_ALREADY_INITIALIZED,
+            "ONNX Runtime initialization error: model already initialized with '" + loaded_model_path +
+                "'; call finalize_jaxpip_model() before loading '" + std::string(model_path) + "'.");
     }
 
     try {
@@ -73,12 +81,19 @@ int init_jaxpip_model_status(const char* model_path)
         session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
         ort_session = new Ort::Session(*ort_env, model_path, session_options);
+        if (ort_session->GetInputCount() < 1 || ort_session->GetOutputCount() < 2) {
+            release_ort_resources();
+            return set_last_error(
+                JAXPIP_ERR_INIT_FAILED,
+                "ONNX Runtime initialization error: model must have at least 1 input and 2 outputs (energy, forces).");
+        }
         memory_info = new Ort::MemoryInfo(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
 
         Ort::AllocatorWithDefaultOptions allocator;
         input_name = ort_session->GetInputNameAllocated(0, allocator).get();
         output_energy_name = ort_session->GetOutputNameAllocated(0, allocator).get();
         output_forces_name = ort_session->GetOutputNameAllocated(1, allocator).get();
+        loaded_model_path = model_path;
 
         clear_last_error();
         std::cout << "JaxPIP ONNX model loaded successfully (backend: ONNX Runtime)." << std::endl;
@@ -132,10 +147,29 @@ int eval_jaxpip_model_status(const double* coords, const int* num_atoms, double*
             input_names, &input_tensor, 1,
             output_names, 2);
 
-        double* out_energy = output_tensors[0].GetTensorMutableData<double>();
-        *energy = out_energy[0];
+        if (output_tensors.size() != 2 || !output_tensors[0].IsTensor() || !output_tensors[1].IsTensor()) {
+            return set_last_error(
+                JAXPIP_ERR_EVAL_FAILED,
+                "ONNX Runtime evaluation error: expected 2 output tensors (energy, forces).");
+        }
 
-        double* out_forces = output_tensors[1].GetTensorMutableData<double>();
+        auto e_info = output_tensors[0].GetTensorTypeAndShapeInfo();
+        auto f_info = output_tensors[1].GetTensorTypeAndShapeInfo();
+        if (e_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE || e_info.GetElementCount() != 1) {
+            return set_last_error(
+                JAXPIP_ERR_EVAL_FAILED,
+                "ONNX Runtime evaluation error: energy output must be a scalar double tensor (size 1).");
+        }
+        if (f_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE || f_info.GetElementCount() != tensor_size) {
+            return set_last_error(
+                JAXPIP_ERR_EVAL_FAILED,
+                "ONNX Runtime evaluation error: forces output must be a double tensor of size " +
+                    std::to_string(tensor_size) + ", got " + std::to_string(f_info.GetElementCount()) + ".");
+        }
+
+        const double* out_energy = output_tensors[0].GetTensorData<double>();
+        const double* out_forces = output_tensors[1].GetTensorData<double>();
+        *energy = out_energy[0];
         std::memcpy(forces, out_forces, tensor_size * sizeof(double));
 
         clear_last_error();

@@ -126,11 +126,20 @@ class PolynomialNeuralNetwork(eqx.Module):
             "isru": ISRU(),
         }
 
-        activation_fn = (
-            _activation_map[activation.lower()]
-            if isinstance(activation, str)
-            else activation
-        )
+        if isinstance(activation, str):
+            act_key = activation.lower()
+            if act_key not in _activation_map:
+                raise ValueError(
+                    f"Unsupported built-in activation: {activation!r} "
+                    f"(expected one of {sorted(_activation_map)})"
+                )
+            activation_fn = _activation_map[act_key]
+        else:
+            if not callable(activation):
+                raise ValueError(
+                    f"activation must be a built-in name or callable, got {type(activation).__name__}"
+                )
+            activation_fn = activation
 
         param_initializer = jax.nn.initializers.glorot_uniform()
 
@@ -237,29 +246,39 @@ class PolynomialNeuralNetwork(eqx.Module):
                         f"loaded basis_sha256={loaded_sha256})."
                     )
 
-            saved_activation = hyperparams["activation"]
-            if activation is not None:
-                if (
-                    isinstance(saved_activation, str)
-                    and saved_activation.lower() != "custom"
-                    and isinstance(activation, str)
-                    and activation.lower() != saved_activation.lower()
-                ):
+            saved_activation = hyperparams.get("activation", "tanh")
+            if not isinstance(saved_activation, str):
+                raise ValueError(
+                    f"Invalid activation metadata in checkpoint: {saved_activation!r}"
+                )
+            saved_act_norm = saved_activation.lower()
+
+            if saved_act_norm == "custom":
+                if activation is None:
                     raise ValueError(
-                        "Checkpoint activation mismatch: saved with "
-                        f"{saved_activation!r}, got {activation!r}."
+                        "Checkpoint was saved with a custom activation ('custom'); "
+                        "pass the matching activation callable/module via "
+                        "PolynomialNeuralNetwork.from_file(..., activation=...)."
+                    )
+                if isinstance(activation, str):
+                    raise ValueError(
+                        "Checkpoint activation mismatch: saved with custom activation "
+                        f"('custom'), cannot load with built-in activation {activation!r}; "
+                        "pass the matching custom callable/module."
                     )
                 resolved_activation = activation
-            elif (
-                isinstance(saved_activation, str)
-                and saved_activation.lower() == "custom"
-            ):
-                raise ValueError(
-                    "Checkpoint was saved with a custom activation ('custom'); "
-                    "pass the matching activation callable/module via "
-                    "PolynomialNeuralNetwork.from_file(..., activation=...)."
-                )
             else:
+                if activation is not None:
+                    if not isinstance(activation, str):
+                        raise ValueError(
+                            "Checkpoint activation mismatch: saved with built-in activation "
+                            f"{saved_activation!r}, cannot load with a custom activation callable/module."
+                        )
+                    if activation.lower() != saved_act_norm:
+                        raise ValueError(
+                            "Checkpoint activation mismatch: saved with "
+                            f"{saved_activation!r}, got {activation!r}."
+                        )
                 resolved_activation = saved_activation
 
             skeleton = cls(

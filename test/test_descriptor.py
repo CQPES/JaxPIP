@@ -105,7 +105,24 @@ def test_alpha_scales_the_kernel(water_desc):
     np.testing.assert_allclose(np.sqrt(p1[2]), p2[2], atol=1e-13)
 
 
-@pytest.mark.parametrize("bad_alpha", [0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False])
+@pytest.mark.parametrize(
+    "bad_alpha",
+    [
+        0.0,
+        -1.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.array(True),
+        "1.0",
+        b"1.0",
+        10**400,
+    ],
+)
 def test_invalid_alpha_rejected(bad_alpha):
     B = np.asarray([m for orb in WATER_BASIS for m in orb], dtype=np.uint8)
     s = np.repeat(np.arange(len(WATER_BASIS), dtype=np.int32), [len(o) for o in WATER_BASIS])
@@ -128,13 +145,42 @@ def test_nested_basis_validation_matches_from_flat(tmp_path):
         [[[-1, 0, 0]]],                    # negative exponent
         [[[256, 0, 0]]],                   # exceeds uint8 max 255
         [[[0.5, 0.0, 0.0]]],               # non-integer exponent
-        [[[True, False, False]]],          # bool exponent
+        [[[True, False, False]]],          # pure bool exponent
+        [[[True, 0, 0]]],                  # mixed Python bool + int
+        [[[np.bool_(True), 0, 0]]],        # mixed NumPy bool + int
     ]
     for idx, bad in enumerate(bad_cases):
         with pytest.raises(ValueError):
             PolynomialDescriptor(bad, alpha=1.0)
 
-        p = tmp_path / f"bad_{idx}.json"
-        p.write_text(json.dumps(bad))
-        with pytest.raises(RuntimeError, match="Failed to load basis file"):
-            PolynomialDescriptor.from_file(str(p), alpha=1.0)
+        if idx < len(bad_cases) - 1:  # np.bool_ is not JSON-serializable
+            p = tmp_path / f"bad_{idx}.json"
+            p.write_text(json.dumps(bad))
+            with pytest.raises(RuntimeError, match="Failed to load basis file"):
+                PolynomialDescriptor.from_file(str(p), alpha=1.0)
+
+
+def test_flat_seg_ids_unsigned_narrow_and_oom_guards():
+    B2 = np.array([[0, 0, 0], [1, 0, 0]], dtype=np.uint8)
+
+    # Descending unsigned seg ids must NOT bypass monotonicity via underflow.
+    for udt in (np.uint8, np.uint16, np.uint32, np.uint64):
+        s_desc = np.array([1, 0], dtype=udt)
+        with pytest.raises(ValueError, match="non-decreasing"):
+            PolynomialDescriptor.from_flat(B2, s_desc, alpha=1.0)
+
+    # Huge malformed max seg id must be rejected in O(1) memory (no ~2 GiB alloc).
+    for huge_s in (
+        np.array([0, 2**31 - 1], dtype=np.int32),
+        np.array([0, 2**62], dtype=np.int64),
+        np.array([1, 1], dtype=np.int32),
+    ):
+        with pytest.raises(ValueError, match="contiguously"):
+            PolynomialDescriptor.from_flat(B2, huge_s, alpha=1.0)
+
+    # Valid narrow signed int8 ascending segments (0..127) must NOT overflow.
+    B128 = np.zeros((128, 3), dtype=np.uint8)
+    B128[:, 0] = np.arange(128, dtype=np.uint8)
+    s128 = np.arange(128, dtype=np.int8)
+    d = PolynomialDescriptor.from_flat(B128, s128, alpha=1.0)
+    assert d.feature_dim == 128

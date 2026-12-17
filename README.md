@@ -283,6 +283,7 @@ For C/C++, include `c_api/jaxpip.h`, then call the runtime in this order:
 
 ```c
 #include "c_api/jaxpip.h"
+#include <stdio.h>
 
 int main(void) {
     int n_atoms = 3;
@@ -290,18 +291,31 @@ int main(void) {
     double energy;
     double forces[9];
 
-    init_jaxpip_model("model.onnx");
+    if (init_jaxpip_model_status("model.onnx") != JAXPIP_OK) {
+        fprintf(stderr, "init failed: %s\n", jaxpip_last_error_message());
+        return 1;
+    }
 
-    eval_jaxpip_model(xyz, &n_atoms, &energy, forces);
+    if (eval_jaxpip_model_status(xyz, &n_atoms, &energy, forces) != JAXPIP_OK) {
+        fprintf(stderr, "eval failed: %s\n", jaxpip_last_error_message());
+        finalize_jaxpip_model();
+        return 1;
+    }
 
     finalize_jaxpip_model();
     return 0;
 }
 ```
 
-- Call `init_jaxpip_model` once before the MD loop.
-- Call `eval_jaxpip_model` repeatedly inside the MD loop.
+- Call `init_jaxpip_model_status` (or legacy `init_jaxpip_model`) once before the
+  MD loop. Re-initializing with a different path without calling
+  `finalize_jaxpip_model()` returns `JAXPIP_ERR_ALREADY_INITIALIZED`.
+- Call `eval_jaxpip_model_status` (or legacy `eval_jaxpip_model`) repeatedly
+  inside the MD loop. Legacy void callers can inspect `jaxpip_is_initialized()`,
+  `jaxpip_last_error_code()`, and `jaxpip_last_error_message()`.
 - Call `finalize_jaxpip_model` at the end to release backend resources.
+- The process-global C API state is **not thread-safe**; invoke from a single
+  thread or serialize calls externally.
 - Coordinates and forces are flattened, row-major `double` arrays of length
   `3 * n_atoms`.
 - Coordinates are in Angstroms.
@@ -323,7 +337,7 @@ c++ -O3 -std=c++17 -I<onnxruntime-include> program.cpp c_api/jaxpip_ort.cpp \
 
 # OpenVINO
 c++ -O3 -std=c++17 -I<openvino-include> program.cpp c_api/jaxpip_ov.cpp \
-    -L<openvino-lib> -lopenvinoc
+    -L<openvino-lib> -lopenvino
 ```
 
 Fortran code can use the interface module in

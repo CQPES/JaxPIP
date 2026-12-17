@@ -193,6 +193,10 @@ def test_nn_custom_activation_save_load_roundtrip(water_desc, tmp_path):
         with pytest.raises(ValueError, match="custom activation"):
             PolynomialNeuralNetwork.from_file(str(basis_file), ckpt)
 
+        # Passing a built-in activation string to a custom checkpoint must fail.
+        with pytest.raises(ValueError, match="activation mismatch"):
+            PolynomialNeuralNetwork.from_file(str(basis_file), ckpt, activation="tanh")
+
         # Passing the matching custom activation restores weights & outputs exactly.
         loaded = PolynomialNeuralNetwork.from_file(
             str(basis_file),
@@ -204,7 +208,7 @@ def test_nn_custom_activation_save_load_roundtrip(water_desc, tmp_path):
         chex.assert_trees_all_close(e1, e2, atol=1e-14)
         chex.assert_trees_all_close(f1, f2, atol=1e-14)
 
-    # Mismatched built-in activation string raises ValueError.
+    # Built-in checkpoint rejects mismatched built-in string OR custom callable override.
     tanh_model = PolynomialNeuralNetwork(
         descriptor=water_desc,
         hidden_layers=[4],
@@ -214,4 +218,33 @@ def test_nn_custom_activation_save_load_roundtrip(water_desc, tmp_path):
     tanh_ckpt = tanh_model.save(str(tmp_path / "nn_tanh.eqx"))
     with pytest.raises(ValueError, match="activation mismatch"):
         PolynomialNeuralNetwork.from_file(str(basis_file), tanh_ckpt, activation="isru")
+    with pytest.raises(ValueError, match="activation mismatch"):
+        PolynomialNeuralNetwork.from_file(str(basis_file), tanh_ckpt, activation=jax.nn.silu)
+    with pytest.raises(ValueError, match="activation mismatch"):
+        PolynomialNeuralNetwork.from_file(
+            str(basis_file), tanh_ckpt, activation=eqx.nn.Lambda(jax.nn.tanh)
+        )
+
+    # Unknown built-in string raises ValueError (never bare KeyError).
+    with pytest.raises(ValueError, match="Unsupported built-in activation"):
+        PolynomialNeuralNetwork(
+            descriptor=water_desc,
+            hidden_layers=[4],
+            key=jax.random.PRNGKey(9),
+            activation="relu",
+        )
+
+    # Legacy header omitting the "activation" key defaults to "tanh" cleanly.
+    with open(tanh_ckpt, "rb") as f:
+        hdr = json.loads(f.readline().decode("utf-8"))
+        body = f.read()
+    hdr.pop("activation", None)
+    legacy_ckpt = str(tmp_path / "nn_legacy_no_act.eqx")
+    with open(legacy_ckpt, "wb") as f:
+        f.write((json.dumps(hdr) + "\n").encode("utf-8"))
+        f.write(body)
+    loaded_legacy = PolynomialNeuralNetwork.from_file(str(basis_file), legacy_ckpt)
+    e_ref = jax.vmap(tanh_model.get_energy)(xyzs)
+    e_leg = jax.vmap(loaded_legacy.get_energy)(xyzs)
+    chex.assert_trees_all_close(e_ref, e_leg, atol=1e-14)
 

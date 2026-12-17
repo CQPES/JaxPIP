@@ -7,6 +7,7 @@ module jaxpip_mod
     integer(kind=c_int), parameter :: JAXPIP_ERR_NOT_INITIALIZED = 2_c_int
     integer(kind=c_int), parameter :: JAXPIP_ERR_INIT_FAILED = 3_c_int
     integer(kind=c_int), parameter :: JAXPIP_ERR_EVAL_FAILED = 4_c_int
+    integer(kind=c_int), parameter :: JAXPIP_ERR_ALREADY_INITIALIZED = 5_c_int
 
     interface
 
@@ -50,6 +51,11 @@ module jaxpip_mod
         use iso_c_binding, only: c_int
         implicit none
     end function jaxpip_last_error_code
+
+    type(c_ptr) function jaxpip_last_error_message() bind(c, name="jaxpip_last_error_message")
+        use iso_c_binding, only: c_ptr
+        implicit none
+    end function jaxpip_last_error_message
 
     subroutine finalize_jaxpip_model() bind(c, name="finalize_jaxpip_model")
         implicit none

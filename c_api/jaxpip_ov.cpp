@@ -10,6 +10,7 @@
 static ov::Core* ov_core = nullptr;
 static ov::CompiledModel* ov_compiled_model = nullptr;
 static ov::InferRequest* ov_infer_request = nullptr;
+static std::string loaded_model_path;
 
 static int last_error_code = JAXPIP_OK;
 static std::string last_error_message;
@@ -42,21 +43,28 @@ static void release_ov_resources()
         delete ov_core;
         ov_core = nullptr;
     }
+    loaded_model_path.clear();
 }
 
 extern "C" {
 
 int init_jaxpip_model_status(const char* model_path)
 {
-    if (ov_infer_request != nullptr) {
-        clear_last_error();
-        return JAXPIP_OK;
-    }
-
     if (model_path == nullptr || model_path[0] == '\0') {
         return set_last_error(
             JAXPIP_ERR_INVALID_ARG,
             "OpenVINO initialization error: model_path must be a non-empty string.");
+    }
+
+    if (ov_infer_request != nullptr) {
+        if (loaded_model_path == model_path) {
+            clear_last_error();
+            return JAXPIP_OK;
+        }
+        return set_last_error(
+            JAXPIP_ERR_ALREADY_INITIALIZED,
+            "OpenVINO initialization error: model already initialized with '" + loaded_model_path +
+                "'; call finalize_jaxpip_model() before loading '" + std::string(model_path) + "'.");
     }
 
     try {
@@ -69,7 +77,14 @@ int init_jaxpip_model_status(const char* model_path)
         };
 
         ov_compiled_model = new ov::CompiledModel(ov_core->compile_model(model, "CPU", config));
+        if (ov_compiled_model->inputs().size() < 1 || ov_compiled_model->outputs().size() < 2) {
+            release_ov_resources();
+            return set_last_error(
+                JAXPIP_ERR_INIT_FAILED,
+                "OpenVINO initialization error: model must have at least 1 input and 2 outputs (energy, forces).");
+        }
         ov_infer_request = new ov::InferRequest(ov_compiled_model->create_infer_request());
+        loaded_model_path = model_path;
 
         clear_last_error();
         std::cout << "JaxPIP ONNX model loaded successfully (backend: OpenVINO)." << std::endl;
@@ -117,11 +132,22 @@ int eval_jaxpip_model_status(const double* coords, const int* num_atoms, double*
         ov_infer_request->infer();
 
         ov::Tensor energy_tensor = ov_infer_request->get_output_tensor(0);
-        const double* out_energy = energy_tensor.data<double>();
-        *energy = out_energy[0];
-
         ov::Tensor forces_tensor = ov_infer_request->get_output_tensor(1);
+        if (energy_tensor.get_element_type() != ov::element::f64 || energy_tensor.get_size() != 1) {
+            return set_last_error(
+                JAXPIP_ERR_EVAL_FAILED,
+                "OpenVINO evaluation error: energy output must be a scalar f64 tensor (size 1).");
+        }
+        if (forces_tensor.get_element_type() != ov::element::f64 || forces_tensor.get_size() != tensor_size) {
+            return set_last_error(
+                JAXPIP_ERR_EVAL_FAILED,
+                "OpenVINO evaluation error: forces output must be an f64 tensor of size " +
+                    std::to_string(tensor_size) + ", got " + std::to_string(forces_tensor.get_size()) + ".");
+        }
+
+        const double* out_energy = energy_tensor.data<double>();
         const double* out_forces = forces_tensor.data<double>();
+        *energy = out_energy[0];
         std::memcpy(forces, out_forces, tensor_size * sizeof(double));
 
         clear_last_error();

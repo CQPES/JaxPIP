@@ -952,11 +952,13 @@ def build_cpu_chunked_scan_irred(
 
 def _validate_alpha(alpha: Any) -> float:
     """Validate that ``alpha`` is a finite strictly positive real number."""
-    if isinstance(alpha, bool):
+    if isinstance(alpha, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"alpha must be a finite positive number, got {alpha!r}")
+    if isinstance(alpha, (np.ndarray, jax.Array)) and np.dtype(alpha.dtype) == np.bool_:
         raise ValueError(f"alpha must be a finite positive number, got {alpha!r}")
     try:
         val = float(alpha)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"alpha must be a finite positive number, got {alpha!r}") from exc
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(
@@ -992,6 +994,26 @@ def _validate_nested_basis(
         raw_orbit_len[i] = n_orb
 
     rows = list(itertools.chain.from_iterable(basis_set))
+    row_types = set(map(type, rows))
+    if row_types <= {list, tuple}:
+        elem_types = set(map(type, itertools.chain.from_iterable(rows)))
+        if bool in elem_types or any(issubclass(t, np.bool_) for t in elem_types):
+            raise ValueError("basis_set exponents must be integers, not bool")
+    else:
+        for row in rows:
+            if isinstance(row, np.ndarray):
+                if row.dtype == np.bool_:
+                    raise ValueError("basis_set exponents must be integers, not bool")
+            elif isinstance(row, (str, bytes)) or not hasattr(row, "__len__"):
+                raise ValueError(
+                    "Each monomial in basis_set must be a sequence of integers"
+                )
+            else:
+                elem_types = set(map(type, row))
+                if bool in elem_types or any(
+                    issubclass(t, np.bool_) for t in elem_types
+                ):
+                    raise ValueError("basis_set exponents must be integers, not bool")
     try:
         raw_arr = np.asarray(rows)
     except ValueError as exc:
@@ -1053,18 +1075,34 @@ def _validate_flat_basis(
             f"poly_seg_ids has length {seg.shape[0]} but basis_matrix has "
             f"{B.shape[0]} rows"
         )
-    if seg.size and (int(seg.min()) < 0 or np.any(np.diff(seg) < 0)):
-        bad = "must be non-decreasing" if int(seg.min()) >= 0 else "must be >= 0"
-        raise ValueError(f"poly_seg_ids {bad}, got {seg[:8].tolist()}...")
-    # contiguous coverage of 0 .. P - 1: every id in range appears
-    present = np.zeros(int(seg.max()) + 1, dtype=bool) if seg.size else np.zeros(0, dtype=bool)
     if seg.size:
-        present[seg] = True
-    if not bool(present.all()):
-        missing = int(np.flatnonzero(~present)[0])
-        raise ValueError(
-            f"poly_seg_ids must cover 0 .. P - 1 contiguously; segment {missing} is empty"
-        )
+        if int(seg.min()) < 0:
+            raise ValueError(f"poly_seg_ids must be >= 0, got {seg[:8].tolist()}...")
+        # Direct elementwise comparison avoids unsigned underflow and narrow
+        # signed overflow in np.diff(seg).
+        if bool(np.any(seg[1:] < seg[:-1])):
+            raise ValueError(
+                f"poly_seg_ids must be non-decreasing, got {seg[:8].tolist()}..."
+            )
+        # Non-decreasing non-negative seg covers 0 .. P - 1 contiguously iff
+        # seg[0] == 0 and adjacent steps never exceed 1 (O(1) extra memory,
+        # preventing huge allocations on malformed large seg.max()).
+        if int(seg[0]) != 0:
+            raise ValueError(
+                "poly_seg_ids must cover 0 .. P - 1 contiguously; segment 0 is empty"
+            )
+        # Since 0 <= seg[:-1] <= seg[1:], seg[1:] - seg[:-1] cannot underflow
+        # or overflow for any signed or unsigned integer dtype.
+        gaps = np.flatnonzero((seg[1:] - seg[:-1]) > 1)
+        if gaps.size:
+            missing = int(seg[int(gaps[0])]) + 1
+            raise ValueError(
+                f"poly_seg_ids must cover 0 .. P - 1 contiguously; segment {missing} is empty"
+            )
+        if int(seg[-1]) >= B.shape[0]:
+            raise ValueError(
+                f"poly_seg_ids max ({int(seg[-1])}) must be < basis_matrix rows ({B.shape[0]})"
+            )
     return B.astype(np.uint8, copy=False), seg.astype(np.int32, copy=False)
 
 

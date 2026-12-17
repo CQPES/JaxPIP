@@ -84,12 +84,18 @@ def test_get_basis_info_exact_isqrt_and_validation():
     assert info_10.num_flat_mono == 1
     assert info_10.max_degree == 0
 
-    # Invalid basis / orbit / non-triangular D must raise ValueError
-    with pytest.raises(ValueError):
-        get_basis_info([])
-    with pytest.raises(ValueError):
-        get_basis_info([[]])
-    with pytest.raises(ValueError):
-        get_basis_info([[[0, 0]]])  # D=2 is not N*(N-1)/2
-    with pytest.raises(ValueError):
-        get_basis_info([[[]]])  # D=0 is invalid
+    # Invalid basis / orbit / non-triangular D / ragged / non-integer / out-of-range
+    for bad in (
+        [],
+        [[]],
+        [[[0, 0]]],                      # D=2 is not N*(N-1)/2
+        [[[]]],                          # D=0 is invalid
+        [[[0, 0, 0]], [[1, 0]]],         # ragged subsequent monomial
+        [[[0.5, 0.0, 0.0]]],             # float exponent
+        [[[-1, 0, 0]]],                  # negative exponent
+        [[[256, 0, 0]]],                 # exceeds uint8 max 255
+        [[[True, 0, 0]]],                # mixed Python bool + int
+        [[[np.bool_(False), 0, 0]]],     # mixed NumPy bool + int
+    ):
+        with pytest.raises(ValueError):
+            get_basis_info(bad)

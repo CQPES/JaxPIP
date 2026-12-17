@@ -159,8 +159,8 @@ Every lazy cache creating JAX arrays (`eval_irred_pure_fn`, `PolynomialDescripto
 
 - Production ONNX export uses `jax2onnx.to_onnx(..., enable_double_precision=True)` and must produce a **strictly `TensorProto.DOUBLE` graph** (no `TensorProto.FLOAT` inputs, outputs, initializers, constants, or `Cast` nodes) matching JAX FP64 to `rtol = 1e-12, atol = 1e-12`.
 - Must support both single-configuration `(N, 3)` and dynamic-batch `("B", N, 3)` export for `PolynomialDescriptor`, `PolynomialLinearModel` (`E` and `E+F`), and `PolynomialNeuralNetwork` (`E` and `E+F`, both `tanh` and `ISRU`) across all backends (`xla`, `star_chord`, `pure_lax` flat and chunked scan).
-- `c_api/jaxpip.h` exposes `extern "C"` symbols implemented identically by `c_api/jaxpip_ort.cpp` (ONNX Runtime) and `c_api/jaxpip_ov.cpp` (OpenVINO), with Fortran bindings in `c_api/jaxpip_mod.f90`:
-  - Status-returning API (returns `0` / `JAXPIP_OK` on success, non-zero error code on failure; rolls back partial allocations on error):
+- `c_api/jaxpip.h` exposes `extern "C"` symbols implemented identically by `c_api/jaxpip_ort.cpp` (ONNX Runtime) and `c_api/jaxpip_ov.cpp` (OpenVINO), with complete Fortran bindings in `c_api/jaxpip_mod.f90` (process-global state; **not thread-safe**, must be called from a single thread or externally serialized):
+  - Status-returning API (returns `0` / `JAXPIP_OK` on success, non-zero error code `1..5` on failure; validates output tensor types and element counts before writing outputs; rolls back partial allocations on error; rejects re-initialization with a different path via `JAXPIP_ERR_ALREADY_INITIALIZED`):
     - `int init_jaxpip_model_status(const char* model_path);`
     - `int eval_jaxpip_model_status(const double* coords, const int* num_atoms, double* energy, double* forces);`
     - `int jaxpip_is_initialized(void);`

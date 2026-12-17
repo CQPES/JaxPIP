@@ -9,8 +9,28 @@ from jax import numpy as jnp
 import numpy as np
 
 from jaxpip.descriptor import PolynomialDescriptor
-from jaxpip.descriptor._plan import has_ad_tracer, is_export_or_symbolic_tracing
+from jaxpip.descriptor._plan import (
+    _mm_hi,
+    has_ad_tracer,
+    is_export_or_symbolic_tracing,
+)
 from jaxpip.model.activation import ISRU
+
+
+def _apply_layer(layer, h: jax.Array) -> jax.Array:
+    """Evaluate a layer with HIGHEST matmul precision while bypassing jax2onnx's
+    non-differentiable ``eqx.nn.linear`` / ``eqx.nn.lambda`` monkeypatches."""
+    if isinstance(layer, eqx.nn.Linear):
+        dt = h.dtype
+        w = layer.weight.astype(dt) if layer.weight.dtype != dt else layer.weight
+        out = _mm_hi(h, w.T)
+        if layer.bias is not None:
+            b = layer.bias.astype(dt) if layer.bias.dtype != dt else layer.bias
+            out = out + b
+        return out
+    if isinstance(layer, eqx.nn.Lambda):
+        return layer.fn(h)
+    return layer(h)
 
 
 class FeatureScaler(eqx.Module):
@@ -178,6 +198,7 @@ class PolynomialNeuralNetwork(eqx.Module):
             "dtype": jnp.dtype(self.dtype).name,
             "hidden_layers": self._hidden_layers,
             "activation": self._activation_name,
+            "basis_sha256": self.descriptor._plan.basis_fingerprint(),
         }
 
         with open(model_file, "wb") as f:
@@ -205,6 +226,16 @@ class PolynomialNeuralNetwork(eqx.Module):
                 dtype=jnp.dtype(hyperparams.get("dtype", "float64")),
             )
 
+            saved_sha256 = hyperparams.get("basis_sha256")
+            if saved_sha256 is not None:
+                loaded_sha256 = descriptor._plan.basis_fingerprint()
+                if saved_sha256 != loaded_sha256:
+                    raise ValueError(
+                        "Checkpoint basis mismatch: the model was saved with a "
+                        f"different basis (checkpoint basis_sha256={saved_sha256}, "
+                        f"loaded basis_sha256={loaded_sha256})."
+                    )
+
             skeleton = cls(
                 descriptor=descriptor,
                 hidden_layers=hyperparams["hidden_layers"],
@@ -221,17 +252,25 @@ class PolynomialNeuralNetwork(eqx.Module):
         scale, offset = self.scaler.scale_and_offset(dt)
         l0 = self.layers.layers[0]
         w0 = l0.weight.astype(dt) if l0.weight.dtype != dt else l0.weight
-        b0 = l0.bias.astype(dt) if l0.bias.dtype != dt else l0.bias
         W0_T = w0.T
         A_full = jnp.vstack(
             [jnp.zeros((1, W0_T.shape[1]), dtype=dt), scale[:, None] * W0_T]
         )
-        b_eff = b0 + offset @ W0_T
+        b_eff = _mm_hi(offset, W0_T)
+        if l0.bias is not None:
+            b0 = l0.bias.astype(dt) if l0.bias.dtype != dt else l0.bias
+            b_eff = b0 + b_eff
         return plan.prepare_readout_weights(A_full), b_eff
 
     def _eval_tail_from_h0(self, h: jax.Array) -> jax.Array:
         for layer in self.layers.layers[1:]:
-            h = layer(h)
+            h = _apply_layer(layer, h)
+        return self.scaler.unscale_V(h[..., 0])
+
+    def _eval_all_layers(self, x: jax.Array) -> jax.Array:
+        h = x
+        for layer in self.layers.layers:
+            h = _apply_layer(layer, h)
         return self.scaler.unscale_V(h[..., 0])
 
     def _energy_from_y_ring(self, y: jax.Array, pb, pure_lax: bool = False) -> jax.Array:
@@ -247,18 +286,17 @@ class PolynomialNeuralNetwork(eqx.Module):
         p_full = plan._eval_p_from_u_1wave(u)
         X = self.scaler.rescale_p(p_full[..., 1:])
         if X.ndim == 1:
-            return self.scaler.unscale_V(self.layers(X)[0])
-        return jax.vmap(lambda x1: self.scaler.unscale_V(self.layers(x1)[0]))(X)
+            return self._eval_all_layers(X)
+        return jax.vmap(self._eval_all_layers)(X)
 
     def get_energy(
         self,
         xyz: jax.Array,
     ) -> jax.Array:
-        if is_export_or_symbolic_tracing(xyz) or self.descriptor.feature_dim <= 1:
+        if self.descriptor.feature_dim <= 1:
             p_full = self.descriptor(xyz)
             X = self.scaler.rescale_p(p_full[1:])
-            y = self.layers(X)
-            return self.scaler.unscale_V(y[0])
+            return self._eval_all_layers(X)
 
         plan = self.descriptor._plan
         pb = self._prepare_first_layer_readout(xyz.dtype)
@@ -268,13 +306,17 @@ class PolynomialNeuralNetwork(eqx.Module):
         self,
         xyz: jax.Array,
     ) -> Tuple[jax.Array, jax.Array]:
-        if is_export_or_symbolic_tracing(xyz) or self.descriptor.feature_dim <= 1:
+        if self.descriptor.feature_dim <= 1:
             V, g = jax.value_and_grad(self.get_energy)(xyz)
             return V, -(g - jnp.mean(g, axis=0))
 
         plan = self.descriptor._plan
         l0_w = self.layers.layers[0].weight
-        if plan._gpu_1wave_E_T is None or has_ad_tracer(xyz, l0_w):
+        if (
+            is_export_or_symbolic_tracing(xyz)
+            or plan._gpu_1wave_E_u8 is None
+            or has_ad_tracer(xyz, l0_w)
+        ):
             pb = self._prepare_first_layer_readout(xyz.dtype)
             return plan.energy_and_forces(
                 xyz, lambda yv: self._energy_from_y_ring(yv, pb)
@@ -302,9 +344,14 @@ class PolynomialNeuralNetwork(eqx.Module):
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)
+            use_sc_pure = (
+                isinstance(axis_size, int)
+                and plan.chosen_irred_backend == "star_chord"
+                and axis_size >= int(plan._GPU_STAR_CHORD_MIN_BATCH)
+            )
             pb = self._prepare_first_layer_readout(xb.dtype)
             fn_ring = lambda x1: plan.energy_and_forces(
-                x1, lambda yv: self._energy_from_y_ring(yv, pb)
+                x1, lambda yv: self._energy_from_y_ring(yv, pb, pure_lax=use_sc_pure)
             )
             v_b, f_b = jax.vmap(fn_ring)(xb)
             return (v_b, f_b), (True, True)
@@ -320,7 +367,7 @@ class PolynomialNeuralNetwork(eqx.Module):
             V, f = self.get_energy_and_forces(xyz)
             H = jax.hessian(self.get_energy)(xyz).reshape((3 * xyz.shape[0],) * 2)
             return V, f, H
-        if plan._should_use_gpu_1wave(1, xyz.dtype):
+        if plan._should_use_gpu_1wave_hessian(xyz.dtype):
             return plan.energy_forces_and_hessian_from_u_1wave(
                 xyz, self._energy_from_u_1wave
             )

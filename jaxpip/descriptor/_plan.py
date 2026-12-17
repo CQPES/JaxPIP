@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import hashlib
 import itertools
 import math
 from typing import Any, Callable, Optional, Tuple
@@ -11,6 +12,7 @@ from jax import custom_batching
 from jax import numpy as jnp
 import numpy as np
 
+from jaxpip.descriptor._star_chord import StarChordPlan, compile_star_chord_irred
 from jaxpip.types import BasisInfo, InvariantBasis
 
 try:
@@ -23,9 +25,10 @@ except Exception:
     plgpu = None
     _HAS_PALLAS_TRITON = False
 
-# Snapshot original eqx.nn.Linear.__call__ at import time so we can detect
-# jax2onnx._activate_plugin_worlds() monkeypatching in O(1) pointer check.
+# Snapshot original eqx.nn.Linear.__call__ and jnp.matmul at import time so we
+# can detect/bypass jax2onnx._activate_plugin_worlds() monkeypatching in O(1).
 _ORIG_EQX_LINEAR_CALL = eqx.nn.Linear.__call__
+_ORIG_JNP_MATMUL = jnp.matmul
 
 
 def is_export_or_symbolic_tracing(arr: jax.Array) -> bool:
@@ -48,6 +51,56 @@ def has_ad_tracer(*arrays: Any) -> bool:
             else:
                 break
     return False
+
+
+def has_jvp_tracer(*arrays: Any) -> bool:
+    """Return True if any array (or nested BatchTracer payload) carries a JVPTracer."""
+    for a in arrays:
+        cur = a
+        for _ in range(6):
+            tname = type(cur).__name__
+            if tname == "JVPTracer":
+                return True
+            if tname == "BatchTracer" and hasattr(cur, "val"):
+                cur = cur.val
+            else:
+                break
+    return False
+
+
+def _mm_hi(a: jax.Array, b: jax.Array) -> jax.Array:
+    """Matmul pinned to HIGHEST precision so Tensor Core GPUs cannot drop to TF32.
+
+    Calls the pre-monkeypatch ``jnp.matmul`` so ``jax2onnx``'s ``JnpMatmulPlugin``
+    (whose vmap batch rule mishandles 1D x 2D matmuls) is bypassed and JAX
+    lowers directly to ``lax.dot_general`` with ``Precision.HIGHEST``.
+    """
+    return _ORIG_JNP_MATMUL(a, b, precision=jax.lax.Precision.HIGHEST)
+
+
+@jax.custom_vjp
+def _mm_hi_export_safe(a: jax.Array, b: jax.Array) -> jax.Array:
+    """HIGHEST-precision matmul whose VJP emits only standard (1, 0) contractions.
+
+    Avoids ``dot_general(..., dimension_numbers=(((0,), (0,)), ...))`` in
+    reverse-mode AD of two-variable matmuls, which ``jax2onnx``'s Gemm fast-path
+    miscompiles without ``transA=1``.
+    """
+    return _mm_hi(a, b)
+
+
+def _mm_hi_export_safe_fwd(a: jax.Array, b: jax.Array):
+    return _mm_hi(a, b), (a, b)
+
+
+def _mm_hi_export_safe_bwd(res, dz: jax.Array):
+    a, b = res
+    da = _mm_hi(dz, jnp.swapaxes(b, -1, -2))
+    db = _mm_hi(jnp.swapaxes(a, -1, -2), dz)
+    return da, db
+
+
+_mm_hi_export_safe.defvjp(_mm_hi_export_safe_fwd, _mm_hi_export_safe_bwd)
 
 
 def _select_pivots_sparse(
@@ -213,33 +266,46 @@ class PallasOrbitEvaluator:
         self.bwd_valid_j = jnp.asarray(bwd_valid, dtype=jnp.bool_)
 
         # Compact uint8 chunks for zero-atomic FP32 cuBLAS SGEMM backward
-        chunk_sgemm = 32768
-        n_sgemm_chunks = max(1, (self.num_monos + chunk_sgemm - 1) // chunk_sgemm)
-        pad_sg = n_sgemm_chunks * chunk_sgemm
-        sg_fac = np.zeros((self.max_deg, pad_sg), dtype=np.int32)
-        sg_seg = np.full(pad_sg, self.num_orbits, dtype=np.int32)
-        sg_val = np.zeros(pad_sg, dtype=np.bool_)
-        sg_exp = np.zeros((pad_sg, self.num_dist), dtype=np.uint8)
-        if self.num_monos > 0:
-            sg_fac[:, : self.num_monos] = fwd_factors
-            sg_seg[: self.num_monos] = bwd_seg[: self.num_monos]
-            sg_val[: self.num_monos] = True
-            sg_exp[: self.num_monos] = exps_u8
-        self._sg_chunk = chunk_sgemm
-        self._sg_fac_j = jnp.asarray(
-            sg_fac.T.reshape(n_sgemm_chunks, chunk_sgemm, self.max_deg),
-            dtype=jnp.int32,
-        )
-        self._sg_seg_j = jnp.asarray(
-            sg_seg.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.int32
-        )
-        self._sg_val_j = jnp.asarray(
-            sg_val.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.bool_
-        )
-        self._sg_exp_j = jnp.asarray(
-            sg_exp.reshape(n_sgemm_chunks, chunk_sgemm, self.num_dist),
-            dtype=jnp.uint8,
-        )
+        # Only worthwhile for medium-to-small D (<= 96); for large D, sparse
+        # factor kernels or 1-wave row-major GEMM avoid >95% zero-multiply waste.
+        if (
+            self.num_monos > 32768
+            and self.num_dist <= 96
+            and jnp.dtype(dtype) == jnp.float32
+        ):
+            chunk_sgemm = 32768
+            n_sgemm_chunks = max(1, (self.num_monos + chunk_sgemm - 1) // chunk_sgemm)
+            pad_sg = n_sgemm_chunks * chunk_sgemm
+            sg_fac = np.zeros((self.max_deg, pad_sg), dtype=np.int32)
+            sg_seg = np.full(pad_sg, self.num_orbits, dtype=np.int32)
+            sg_val = np.zeros(pad_sg, dtype=np.bool_)
+            sg_exp = np.zeros((pad_sg, self.num_dist), dtype=np.uint8)
+            if self.num_monos > 0:
+                sg_fac[:, : self.num_monos] = fwd_factors
+                sg_seg[: self.num_monos] = bwd_seg[: self.num_monos]
+                sg_val[: self.num_monos] = True
+                sg_exp[: self.num_monos] = exps_u8
+            self._sg_chunk = chunk_sgemm
+            self._sg_fac_j = jnp.asarray(
+                sg_fac.T.reshape(n_sgemm_chunks, chunk_sgemm, self.max_deg),
+                dtype=jnp.int32,
+            )
+            self._sg_seg_j = jnp.asarray(
+                sg_seg.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.int32
+            )
+            self._sg_val_j = jnp.asarray(
+                sg_val.reshape(n_sgemm_chunks, chunk_sgemm), dtype=jnp.bool_
+            )
+            self._sg_exp_j = jnp.asarray(
+                sg_exp.reshape(n_sgemm_chunks, chunk_sgemm, self.num_dist),
+                dtype=jnp.uint8,
+            )
+        else:
+            self._sg_chunk = 0
+            self._sg_fac_j = None
+            self._sg_seg_j = None
+            self._sg_val_j = None
+            self._sg_exp_j = None
 
         self._call_1d = self._build_callable()
 
@@ -346,7 +412,7 @@ class PallasOrbitEvaluator:
             for c in range(1, K):
                 m_blk = m_blk * y_pad[:, f_blk[:, c]]
             gm_blk = gp_pad[:, seg_blk] * m_blk  # (B, C)
-            return gy_acc + (gm_blk @ e_blk.astype(dt)), None
+            return gy_acc + _mm_hi(gm_blk, e_blk.astype(dt)), None
 
         gy0 = jnp.zeros((B, self.num_dist), dtype=dt)
         gy_y, _ = jax.lax.scan(
@@ -360,7 +426,7 @@ class PallasOrbitEvaluator:
     def eval_2d_bwd(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
         B = y_2d.shape[0]
         dt = y_2d.dtype
-        if dt == jnp.float32 and B >= 32 and self.num_monos > 32768:
+        if dt == jnp.float32 and B >= 32 and self._sg_exp_j is not None:
             return self._eval_2d_bwd_fp32_sgemm(y_2d, gp_2d)
 
         D = self.num_dist
@@ -557,14 +623,17 @@ def build_xla_scatter_free_irred(
         safe_y = jnp.where(y != 0.0, y, jnp.ones_like(y))
         rel_dy = jnp.where(y != 0.0, dy / safe_y, jnp.zeros_like(dy))
         E_cast = E_irr.astype(y.dtype) if E_irr.dtype != y.dtype else E_irr
-        dm = m * (rel_dy @ E_cast.T)
+        dm = m * _mm_hi(rel_dy, E_cast.T)
         return m, dm
 
     def eval_orbits(y: jax.Array) -> jax.Array:
         W_cast = W_irr_j.astype(y.dtype) if W_irr_j.dtype != y.dtype else W_irr_j
-        return eval_monos(y) @ W_cast
+        return _mm_hi(eval_monos(y), W_cast)
 
     return eval_orbits
+
+
+_PURE_LAX_FLAT_MAX_MONOS: int = 32_768
 
 
 def build_pure_lax_chunked_irred(
@@ -575,10 +644,39 @@ def build_pure_lax_chunked_irred(
     chunk_m: int = 4096,
 ) -> Callable[[jax.Array], jax.Array]:
     """Pure-LAX chunked scan fallback for higher-order AD (Hessian/jacfwd) and ONNX export
-    on massive bases (> 8192 irreducible monomials) without allocating (B, M_irr)."""
+    on massive bases (> 8192 irreducible monomials) without allocating (B, M_irr).
+
+    Bases with at most ``_PURE_LAX_FLAT_MAX_MONOS`` monomials skip the ``lax.scan`` chunk
+    loop, the chunk padding and the unsorted ``segment_sum``: one flat gather-product and a
+    sorted ``segment_sum`` (``flat_seg`` is non-decreasing by construction)."""
     m_total = int(exps_u8.shape[0])
+    num_dist = int(exps_u8.shape[1])
     n_orb = int(orb_lens.size)
     max_deg = max(1, int(max_deg))
+
+    if 0 < m_total <= _PURE_LAX_FLAT_MAX_MONOS:
+        flat_fac = jnp.asarray(_extract_factors_fast(exps_u8, max_deg), dtype=jnp.int32)
+        flat_seg = jnp.asarray(
+            np.repeat(np.arange(n_orb, dtype=np.int32), orb_lens), dtype=jnp.int32
+        )
+
+        def eval_flat(y: jax.Array) -> jax.Array:
+            dt = y.dtype
+            batch_shape = y.shape[:-1]
+            y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+            m = y_pad[..., flat_fac[0]]
+            for c in range(1, max_deg):
+                m = m * y_pad[..., flat_fac[c]]
+            out_front = jax.ops.segment_sum(
+                jnp.moveaxis(m, -1, 0),
+                flat_seg,
+                num_segments=n_orb,
+                indices_are_sorted=True,
+            )
+            return jnp.moveaxis(out_front, 0, -1)
+
+        return eval_flat
+
     n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
     pad_m = n_chunks * chunk_m
 
@@ -597,7 +695,7 @@ def build_pure_lax_chunked_irred(
     seg_chunks = jnp.asarray(seg_pad.reshape(n_chunks, chunk_m), dtype=jnp.int32)
     val_chunks = jnp.asarray(valid_pad.reshape(n_chunks, chunk_m), dtype=dtype)
 
-    def eval_fn(y: jax.Array) -> jax.Array:
+    def _eval_scan_fwd_only(y: jax.Array) -> jax.Array:
         dt = y.dtype
         batch_shape = y.shape[:-1]
         y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
@@ -608,16 +706,57 @@ def build_pure_lax_chunked_irred(
             m = y_pad[..., f_blk[:, 0]] * v_cast
             for c in range(1, max_deg):
                 m = m * y_pad[..., f_blk[:, c]]
-            # Move chunk axis to front for segment_sum
-            m_front = jnp.moveaxis(m, -1, 0)
-            part_front = jax.ops.segment_sum(m_front, seg_blk, num_segments=n_orb + 1)[
-                :n_orb
-            ]
-            return acc + jnp.moveaxis(part_front, 0, -1), None
+            return acc.at[..., seg_blk].add(m), None
 
-        acc0 = jnp.zeros(batch_shape + (n_orb,), dtype=dt)
+        acc0 = jnp.zeros(batch_shape + (n_orb + 1,), dtype=dt)
         out, _ = jax.lax.scan(body, acc0, (fac_chunks, seg_chunks, val_chunks))
-        return out
+        return out[..., :n_orb]
+
+    @jax.custom_vjp
+    def _eval_scan_export(y: jax.Array) -> jax.Array:
+        return _eval_scan_fwd_only(y)
+
+    def _eval_scan_export_fwd(y: jax.Array):
+        return _eval_scan_fwd_only(y), y
+
+    def _eval_scan_export_bwd(y: jax.Array, gp: jax.Array):
+        # Forward-order scan over independent chunks so jax2onnx (which does not
+        # support reverse=True scans in VJP) can export E+F on massive bases.
+        dt = y.dtype
+        batch_shape = y.shape[:-1]
+        y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+        gp_pad = jnp.concatenate(
+            [gp, jnp.zeros(batch_shape + (1,), dtype=dt)], axis=-1
+        )
+
+        def body_bwd(gy_pad_acc, item):
+            f_blk, seg_blk, v_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            vs = [y_pad[..., f_blk[:, c]] for c in range(max_deg)]
+            prefs = [None] * max_deg
+            prefs[0] = gp_pad[..., seg_blk] * v_cast
+            for c in range(1, max_deg):
+                prefs[c] = prefs[c - 1] * vs[c - 1]
+            suff = jnp.ones(batch_shape + (chunk_m,), dtype=dt)
+            gy_acc = gy_pad_acc
+            for c in range(max_deg - 1, -1, -1):
+                contrib = prefs[c] * suff
+                gy_acc = gy_acc.at[..., f_blk[:, c]].add(contrib)
+                suff = suff * vs[c]
+            return gy_acc, None
+
+        gy0_pad = jnp.zeros(batch_shape + (num_dist + 1,), dtype=dt)
+        gy_pad, _ = jax.lax.scan(
+            body_bwd, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+        )
+        return (gy_pad[..., 1:],)
+
+    _eval_scan_export.defvjp(_eval_scan_export_fwd, _eval_scan_export_bwd)
+
+    def eval_fn(y: jax.Array) -> jax.Array:
+        if is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y):
+            return _eval_scan_export(y)
+        return _eval_scan_fwd_only(y)
 
     return eval_fn
 
@@ -628,18 +767,26 @@ def build_cpu_chunked_scan_irred(
     max_deg: int,
     dtype: Any,
     chunk_m: int = 4096,
+    sparse_bwd: Optional[bool] = None,
 ) -> Callable[[jax.Array], jax.Array]:
-    """Memory-bounded CPU evaluator for massive bases (256k - 1.30M+ monomials).
+    """Memory-bounded CPU evaluator for medium-to-massive irreducible bases.
 
     - B == 1: flat 1D gather-product + sorted segment_sum (zero scan/cast overhead).
-    - B > 1: batch-last (CHUNK_M, B) SIMD segment_sum + BLAS GEMM backward (< 50 MB RAM).
+    - B > 1: batch-last (CHUNK_M, B) SIMD segment_sum forward; backward uses
+      BLAS GEMM for compact D (<= 128) and sparse SIMD prefix-suffix segment_sum
+      for large D (> 128) to avoid >95% zero-multiply waste (< 50 MB RAM).
     """
     m_total = int(exps_u8.shape[0])
     n_orb = int(orb_lens.size)
     num_dist = int(exps_u8.shape[1])
     max_deg = max(1, int(max_deg))
+    if chunk_m == 4096 and 0 < m_total <= 6144:
+        chunk_m = m_total
     n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
     pad_m = n_chunks * chunk_m
+    use_sparse_bwd = (
+        (num_dist > 36 * max_deg) if sparse_bwd is None else bool(sparse_bwd)
+    )
 
     factors = _extract_factors_fast(exps_u8, max_deg)
     fac_pad = np.zeros((max_deg, pad_m), dtype=np.int32)
@@ -656,12 +803,15 @@ def build_cpu_chunked_scan_irred(
     seg_chunks = jnp.asarray(seg_pad.reshape(n_chunks, chunk_m), dtype=jnp.int32)
     val_chunks = jnp.asarray(valid_pad.reshape(n_chunks, chunk_m), dtype=dtype)
 
-    exp_pad = np.zeros((pad_m, num_dist), dtype=np.uint8)
-    if m_total > 0:
-        exp_pad[:m_total] = exps_u8
-    exp_chunks = jnp.asarray(
-        exp_pad.reshape(n_chunks, chunk_m, num_dist), dtype=np.uint8
-    )
+    if not use_sparse_bwd:
+        exp_pad = np.zeros((pad_m, num_dist), dtype=np.uint8)
+        if m_total > 0:
+            exp_pad[:m_total] = exps_u8
+        exp_chunks = jnp.asarray(
+            exp_pad.reshape(n_chunks, chunk_m, num_dist), dtype=np.uint8
+        )
+    else:
+        exp_chunks = None
 
     flat_fac_rows = tuple(jnp.asarray(factors[c], dtype=jnp.int32) for c in range(max_deg))
     flat_seg_j = (
@@ -721,6 +871,31 @@ def build_cpu_chunked_scan_irred(
         y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
         gp_pad_T = jnp.concatenate([gp_2d.T, jnp.zeros((1, B), dtype=dt)], axis=0)
 
+        if use_sparse_bwd:
+            def body_sparse(gy_pad_acc, item):
+                f_blk, seg_blk, v_blk = item
+                v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+                vs = [y_pad_T[f_blk[:, c]] for c in range(max_deg)]
+                prefs = [None] * max_deg
+                prefs[0] = gp_pad_T[seg_blk] * v_cast[:, None]
+                for c in range(1, max_deg):
+                    prefs[c] = prefs[c - 1] * vs[c - 1]
+                suff = jnp.ones((chunk_m, B), dtype=dt)
+                gy_acc = gy_pad_acc
+                for c in range(max_deg - 1, -1, -1):
+                    contrib = prefs[c] * suff
+                    gy_acc = gy_acc + jax.ops.segment_sum(
+                        contrib, f_blk[:, c], num_segments=num_dist + 1
+                    )
+                    suff = suff * vs[c]
+                return gy_acc, None
+
+            gy0_pad = jnp.zeros((num_dist + 1, B), dtype=dt)
+            gy_pad, _ = jax.lax.scan(
+                body_sparse, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+            )
+            return gy_pad[1:].T
+
         def body(gy_T_acc, item):
             f_blk, seg_blk, v_blk, e_blk = item
             v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
@@ -728,7 +903,7 @@ def build_cpu_chunked_scan_irred(
             for c in range(1, max_deg):
                 m_T = m_T * y_pad_T[f_blk[:, c]]
             gm_T = gp_pad_T[seg_blk] * m_T
-            return gy_T_acc + (e_blk.astype(dt).T @ gm_T), None
+            return gy_T_acc + _mm_hi(e_blk.astype(dt).T, gm_T), None
 
         gy0_T = jnp.zeros((num_dist, B), dtype=dt)
         gy_y_T, _ = jax.lax.scan(
@@ -775,8 +950,144 @@ def build_cpu_chunked_scan_irred(
     return call_any
 
 
+def _validate_flat_basis(
+    basis_matrix: Any, poly_seg_ids: Any
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Validate a flat ``(B, s)`` basis and return it as ``(uint8, int32)`` arrays.
+
+    ``basis_matrix`` must be a 2-D integer array with values in ``[0, 255]``
+    and ``D = N * (N - 1) / 2`` columns (one per internuclear pair).  ``poly_seg_ids``
+    must be a 1-D integer array of the same length as ``basis_matrix`` has rows,
+    non-decreasing, and covering ``0 .. P - 1`` contiguously, so that the rows of
+    every polynomial are one contiguous block.  Violations raise ``ValueError``.
+    """
+    B = np.asarray(basis_matrix)
+    seg = np.asarray(poly_seg_ids)
+    if B.ndim != 2:
+        raise ValueError(
+            f"basis_matrix must be 2-D (M, D), got shape {B.shape}"
+        )
+    if B.shape[0] < 1:
+        raise ValueError("basis_matrix must have at least 1 row")
+    if not np.issubdtype(B.dtype, np.integer):
+        raise ValueError(
+            f"basis_matrix must be an integer array, got dtype {B.dtype}"
+        )
+    if B.size and (int(B.min()) < 0 or int(B.max()) > 255):
+        raise ValueError(
+            f"basis_matrix values must lie in [0, 255], got "
+            f"[{int(B.min())}, {int(B.max())}]"
+        )
+    num_dist = int(B.shape[1])
+    # D = N (N - 1) / 2  <=>  8 D + 1 = (2 N - 1)^2 must be a perfect square (N >= 2)
+    root = math.isqrt(8 * num_dist + 1)
+    if num_dist < 1 or root * root != 8 * num_dist + 1:
+        raise ValueError(
+            f"basis_matrix must have D = N * (N - 1) / 2 columns "
+            f"(one per internuclear pair), got D = {num_dist}"
+        )
+    if seg.ndim != 1:
+        raise ValueError(
+            f"poly_seg_ids must be 1-D (M,), got shape {seg.shape}"
+        )
+    if not np.issubdtype(seg.dtype, np.integer):
+        raise ValueError(
+            f"poly_seg_ids must be an integer array, got dtype {seg.dtype}"
+        )
+    if seg.shape[0] != B.shape[0]:
+        raise ValueError(
+            f"poly_seg_ids has length {seg.shape[0]} but basis_matrix has "
+            f"{B.shape[0]} rows"
+        )
+    if seg.size and (int(seg.min()) < 0 or np.any(np.diff(seg) < 0)):
+        bad = "must be non-decreasing" if int(seg.min()) >= 0 else "must be >= 0"
+        raise ValueError(f"poly_seg_ids {bad}, got {seg[:8].tolist()}...")
+    # contiguous coverage of 0 .. P - 1: every id in range appears
+    present = np.zeros(int(seg.max()) + 1, dtype=bool) if seg.size else np.zeros(0, dtype=bool)
+    if seg.size:
+        present[seg] = True
+    if not bool(present.all()):
+        missing = int(np.flatnonzero(~present)[0])
+        raise ValueError(
+            f"poly_seg_ids must cover 0 .. P - 1 contiguously; segment {missing} is empty"
+        )
+    return B.astype(np.uint8, copy=False), seg.astype(np.int32, copy=False)
+
+
+def _hash_u8_matvec(
+    mat_u8: np.ndarray, hv: np.ndarray, chunk_rows: int = 16384
+) -> np.ndarray:
+    """Compute ``mat_u8.astype(np.int64) @ hv`` in bounded-memory chunks."""
+    n = int(mat_u8.shape[0])
+    out = np.empty(n, dtype=np.int64)
+    for a in range(0, n, chunk_rows):
+        b = min(a + chunk_rows, n)
+        out[a:b] = mat_u8[a:b].astype(np.int64) @ hv
+    return out
+
+
+def _build_gpu_adaptive_star_chord(
+    sc_fn: Callable[[jax.Array], jax.Array],
+    small_eval: Any,
+    min_sc_batch: int = 64,
+) -> Callable[[jax.Array], jax.Array]:
+    """Use fused single-launch Pallas kernels for small batches (< min_sc_batch)
+    and O(N^3) Star-Chord contractions for medium/large batches on GPU."""
+
+    @custom_batching.custom_vmap
+    def fwd_vmap(y_1d: jax.Array) -> jax.Array:
+        return small_eval.eval_2d_fwd(y_1d[None, :])[0]
+
+    @fwd_vmap.def_vmap
+    def _fwd_vmap_rule(axis_size, in_batched, y_b):
+        (y_is_b,) = in_batched
+        if not y_is_b:
+            return fwd_vmap(y_b), False
+        if isinstance(axis_size, int) and axis_size < min_sc_batch:
+            return small_eval.eval_2d_fwd(y_b), True
+        return sc_fn(y_b), True
+
+    @custom_batching.custom_vmap
+    def bwd_vmap(y_1d: jax.Array, gp_1d: jax.Array) -> jax.Array:
+        return small_eval.eval_2d_bwd(y_1d[None, :], gp_1d[None, :])[0]
+
+    @bwd_vmap.def_vmap
+    def _bwd_vmap_rule(axis_size, in_batched, y_b, gp_b):
+        yb_flag, gpb_flag = in_batched
+        if not yb_flag:
+            y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+        if not gpb_flag:
+            gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+        if isinstance(axis_size, int) and axis_size < min_sc_batch:
+            return small_eval.eval_2d_bwd(y_b, gp_b), True
+        _, vjp_fn = jax.vjp(sc_fn, y_b)
+        return vjp_fn(gp_b)[0], True
+
+    @jax.custom_vjp
+    def op_1d(y_1d: jax.Array) -> jax.Array:
+        return fwd_vmap(y_1d)
+
+    op_1d.defvjp(lambda y: (fwd_vmap(y), y), lambda y, gp: (bwd_vmap(y, gp),))
+
+    def _call(y: jax.Array) -> jax.Array:
+        if y.ndim == 1:
+            return op_1d(y)
+        orig_batch = y.shape[:-1]
+        if all(isinstance(d, int) for d in orig_batch):
+            B = math.prod(orig_batch)
+            if B < min_sc_batch:
+                return small_eval(y)
+        return sc_fn(y)
+
+    return _call
+
+
 class CompiledBasisPlan:
-    """Algebraic Invariant-Ring + Adaptive Pallas/XLA/SIMD-Scan Execution Engine."""
+    """Algebraic Invariant-Ring + Adaptive Star-Chord/Pallas/XLA/SIMD-Scan Execution Engine."""
+
+    _STAR_CHORD_MIN_MONOS: int = 20_000
+    _PURE_LAX_STAR_CHORD_MIN_MONOS: int = 1_024
+    _GPU_STAR_CHORD_MIN_BATCH: int = 64
 
     def __init__(
         self,
@@ -786,32 +1097,90 @@ class CompiledBasisPlan:
         dtype: Any = jnp.float64,
         min_saved_monos: int = 256,
     ) -> None:
-        self.alpha = float(alpha)
-        self.inv_neg_alpha = -1.0 / float(alpha)
-        self.ln_alpha = math.log(float(alpha)) if float(alpha) > 0.0 else float("nan")
-        self.decay_kernel = decay_kernel
-        self.dtype = dtype
-
+        # Fast C-level flattening into compact uint8!
         raw_num_poly = len(basis_set)
         num_dist = len(basis_set[0][0])
-        num_atoms = int((1 + (1 + 8 * num_dist) ** 0.5) / 2)
-        self.raw_num_poly = raw_num_poly
-        self.num_dist = num_dist
-        self.num_atoms = num_atoms
-
-        # Fast C-level flattening into compact uint8!
         raw_orbit_len = np.fromiter(
             (len(orb) for orb in basis_set), dtype=np.int32, count=raw_num_poly
         )
         raw_flat_u8 = np.asarray(
             list(itertools.chain.from_iterable(basis_set)), dtype=np.uint8
         )
+        self._init_from_flat(
+            raw_flat_u8, raw_orbit_len, alpha, decay_kernel, dtype, min_saved_monos
+        )
+
+    @classmethod
+    def from_flat(
+        cls,
+        basis_matrix: Any,
+        poly_seg_ids: Any,
+        alpha: float = 1.0,
+        decay_kernel: str = "morse",
+        dtype: Any = jnp.float64,
+        min_saved_monos: int = 256,
+        *,
+        _prevalidated: bool = False,
+    ) -> "CompiledBasisPlan":
+        """Build a plan from a flat ``(B, s)`` basis, skipping the nested-list flattening.
+
+        Arguments:
+            basis_matrix: ``(M, D)`` integer exponent matrix ``B`` with values in
+                ``[0, 255]`` and ``D = N * (N - 1) / 2``.
+            poly_seg_ids: ``(M,)`` non-decreasing integer segment ids ``s`` covering
+                ``0 .. P - 1`` contiguously (rows of polynomial ``p`` are contiguous).
+            alpha, decay_kernel, dtype, min_saved_monos: same as ``__init__``.
+        """
+        if _prevalidated:
+            B, seg = basis_matrix, poly_seg_ids
+        else:
+            B, seg = _validate_flat_basis(basis_matrix, poly_seg_ids)
+        # s is validated non-decreasing and contiguous over 0 .. P - 1, so the
+        # segment counts ARE the orbit lengths (rows of polynomial p are contiguous).
+        orbit_len = (
+            np.bincount(seg, minlength=int(seg.max()) + 1).astype(np.int32)
+            if seg.size
+            else np.zeros(0, dtype=np.int32)
+        )
+        plan = cls.__new__(cls)
+        plan._init_from_flat(B, orbit_len, alpha, decay_kernel, dtype, min_saved_monos)
+        return plan
+
+    def _init_from_flat(
+        self,
+        raw_flat_u8: np.ndarray,
+        raw_orbit_len: np.ndarray,
+        alpha: float,
+        decay_kernel: str,
+        dtype: Any,
+        min_saved_monos: int,
+    ) -> None:
+        """Shared initialisation from ``(raw_flat_u8, raw_orbit_len)``.
+
+        ``raw_flat_u8`` is ``(M, D)`` uint8 and ``raw_orbit_len`` ``(P,)`` int32
+        with ``raw_orbit_len.sum() == M``; both must already be validated.
+        """
+        self.alpha = float(alpha)
+        self.inv_neg_alpha = -1.0 / float(alpha)
+        self.ln_alpha = math.log(float(alpha)) if float(alpha) > 0.0 else float("nan")
+        self.decay_kernel = decay_kernel
+        self.dtype = dtype
+
+        raw_num_poly = int(raw_orbit_len.shape[0])
+        num_dist = int(raw_flat_u8.shape[1])
+        num_atoms = (1 + math.isqrt(1 + 8 * num_dist)) // 2
+        self.raw_num_poly = raw_num_poly
+        self.num_dist = num_dist
+        self.num_atoms = num_atoms
+
         num_flat_mono = int(raw_flat_u8.shape[0])
         raw_mono_degs = raw_flat_u8.sum(axis=1, dtype=np.int32)
         max_deg = int(raw_mono_degs.max()) if raw_mono_degs.size else 0
 
         self.raw_orbit_len = raw_orbit_len
         self.raw_flat_u8 = raw_flat_u8
+        # Lazily computed SHA-256 of the raw basis; None until save()/from_file() asks.
+        self._basis_fingerprint: Optional[str] = None
         self.basis_info = BasisInfo(
             num_atoms=num_atoms,
             num_flat_mono=num_flat_mono,
@@ -831,16 +1200,33 @@ class CompiledBasisPlan:
 
         self.platform = jax.devices()[0].platform
 
-        # Pre-store single-wave 1-pass GPU arrays ONLY when on GPU and M <= 65,536
-        if self.platform == "gpu" and 0 < num_flat_mono <= 65536:
-            self._gpu_1wave_E_T = jnp.asarray(raw_flat_u8.T, dtype=dtype)
+        # Pre-store compact row-major (M, D) uint8 arrays on GPU for single-wave
+        # 1-pass evaluation (coalesced aligned cuBLAS SGEMM E @ u.T without odd-M
+        # stride misalignment, <= 100 MB even at M = 350k).
+        if self.platform == "gpu" and 0 < num_flat_mono <= 400_000:
+            self._gpu_1wave_E_u8 = jnp.asarray(raw_flat_u8, dtype=jnp.uint8)
             self._gpu_1wave_seg = jnp.asarray(
                 np.repeat(np.arange(raw_num_poly, dtype=np.int32), raw_orbit_len),
                 dtype=jnp.int32,
             )
         else:
-            self._gpu_1wave_E_T = None
+            self._gpu_1wave_E_u8 = None
             self._gpu_1wave_seg = None
+
+        # Tiny FP64 bases (M <= 20_000, <= 10 MB in float64): keep the exponent
+        # matrix already cast to float64 so B = 1 evaluation skips the runtime
+        # uint8 -> float64 conversion kernel.  (In FP32 we intentionally keep
+        # uint8 on-the-fly cast so default matmul precision on Tensor Core GPUs
+        # does not silently downgrade integer exponents to 10-bit TF32.)
+        self._gpu_1wave_E_dtype = (
+            jnp.asarray(raw_flat_u8, dtype=dtype)
+            if (
+                self._gpu_1wave_E_u8 is not None
+                and 0 < num_flat_mono <= 20_000
+                and jnp.dtype(dtype) == jnp.float64
+            )
+            else None
+        )
 
         raw_offsets = np.zeros(raw_num_poly + 1, dtype=np.int32)
         np.cumsum(raw_orbit_len, out=raw_offsets[1:])
@@ -854,7 +1240,7 @@ class CompiledBasisPlan:
             dtype=np.int64,
         )
         raw_hashes = (
-            raw_flat_u8.astype(np.int64) @ h_vec
+            _hash_u8_matvec(raw_flat_u8, h_vec)
             if num_dist > 0
             else np.zeros(num_flat_mono, dtype=np.int64)
         )
@@ -903,6 +1289,9 @@ class CompiledBasisPlan:
             mono_degs = raw_mono_degs
 
         self.num_poly = num_poly
+        # Deduplicated basis kept for the lazy Star-Chord compile in eval_irred_pure_fn.
+        self._dedup_flat_u8 = flat_u8
+        self._dedup_orbit_len = orbit_len
         orbit_deg = (
             mono_degs[orb_offsets[:-1]].astype(np.int32)
             if num_poly
@@ -940,7 +1329,7 @@ class CompiledBasisPlan:
                         size=num_dist,
                         dtype=np.int64,
                     )
-                    flat_hashes = flat_u8.astype(np.int64) @ hv
+                    flat_hashes = _hash_u8_matvec(flat_u8, hv)
                 order_h = np.argsort(flat_hashes)
                 sorted_h = flat_hashes[order_h]
                 if flat_hashes.size <= 1 or bool(np.all(np.diff(sorted_h) != 0)):
@@ -1136,6 +1525,10 @@ class CompiledBasisPlan:
         self.has_irred_higher = len(irred_higher) > 0
         self.m_irr_total = 0
         self.n_irr_orbits = len(irred_higher)
+        self.star_chord_plan: Optional[StarChordPlan] = None
+        self.m_sc_saved = 0
+        self._eval_irred_pure_fn_cache: Optional[Callable[[jax.Array], jax.Array]] = None
+        self._irr_pure_build_args: Optional[Tuple[Any, ...]] = None
         if self.has_irred_higher:
             irr_orb_lens = np.array(
                 [orbit_len[k] for k in irred_higher], dtype=np.int32
@@ -1147,38 +1540,101 @@ class CompiledBasisPlan:
             irr_exps_u8 = np.vstack(irr_slices)
             max_irr_deg = max(1, int(irr_exps_u8.sum(axis=1).max()))
 
-            if self.platform == "gpu" and _HAS_PALLAS_TRITON and self.m_irr_total > 4096:
-                self.chosen_irred_backend = "pallas"
-                self.eval_irred_fn = PallasOrbitEvaluator(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, num_dist, dtype
-                )
-                self.eval_irred_pure_fn = (
-                    build_xla_scatter_free_irred(
-                        irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
+            def _build_irred_fallback(
+                exps_u8: np.ndarray, orb_lens: np.ndarray, max_d: int
+            ):
+                m_tot = int(orb_lens.sum())
+                n_orb = int(orb_lens.size)
+                if self.platform == "gpu" and _HAS_PALLAS_TRITON and m_tot > 4096:
+                    fn = PallasOrbitEvaluator(
+                        exps_u8, orb_lens, max_d, num_dist, dtype
                     )
-                    if self.m_irr_total <= 8192
-                    else build_pure_lax_chunked_irred(
-                        irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
+                    return "pallas", fn, None, (exps_u8, orb_lens, max_d, m_tot)
+                if m_tot > 8192 or (m_tot * n_orb > 200_000):
+                    fn = build_cpu_chunked_scan_irred(
+                        exps_u8, orb_lens, max_d, dtype
                     )
+                    return "cpu_scan", fn, None, (exps_u8, orb_lens, max_d, m_tot)
+                fn = build_xla_scatter_free_irred(exps_u8, orb_lens, max_d, dtype)
+                return "xla", fn, fn, None
+
+            min_sc_monos = int(self._STAR_CHORD_MIN_MONOS)
+            sc_plan = (
+                compile_star_chord_irred(
+                    flat_u8, orbit_len, irr_exps_u8, irr_orb_lens, dtype=dtype
                 )
-            elif self.m_irr_total > 8192:
-                self.chosen_irred_backend = "cpu_scan"
-                self.eval_irred_fn = build_cpu_chunked_scan_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
+                if self.m_irr_total >= min_sc_monos
+                else None
+            )
+
+            if sc_plan is not None and sc_plan.n_rem == 0:
+                self.star_chord_plan = sc_plan
+                self.m_sc_saved = sc_plan.saved_monos
+                self.chosen_irred_backend = "star_chord"
+                self._eval_irred_pure_fn_cache = sc_plan.eval_fn
+                if (
+                    self.platform == "gpu"
+                    and _HAS_PALLAS_TRITON
+                    and self.m_irr_total > 4096
+                ):
+                    pallas_small = PallasOrbitEvaluator(
+                        irr_exps_u8, irr_orb_lens, max_irr_deg, num_dist, dtype
+                    )
+                    self.eval_irred_fn = _build_gpu_adaptive_star_chord(
+                        sc_plan.eval_fn,
+                        pallas_small,
+                        min_sc_batch=int(self._GPU_STAR_CHORD_MIN_BATCH),
+                    )
+                else:
+                    self.eval_irred_fn = sc_plan.eval_fn
+            elif (
+                sc_plan is not None
+                and sc_plan.n_rem > 0
+                and sc_plan.saved_monos >= min_sc_monos
+            ):
+                self.star_chord_plan = sc_plan
+                self.m_sc_saved = sc_plan.saved_monos
+                rem_exps_u8 = irr_exps_u8[sc_plan.rem_rows]
+                rem_orb_lens = irr_orb_lens[sc_plan.rem_slots]
+                rem_max_deg = max(1, int(rem_exps_u8.sum(axis=1).max()))
+                rem_backend, rem_fn, rem_pure_fn, rem_pure_args = _build_irred_fallback(
+                    rem_exps_u8, rem_orb_lens, rem_max_deg
                 )
-                self.eval_irred_pure_fn = build_pure_lax_chunked_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
-                )
+                stitch_j = jnp.asarray(sc_plan.stitch_perm, dtype=jnp.int32)
+                sc_fn = sc_plan.eval_fn
+
+                def _stitch(fn_rem: Callable[[jax.Array], jax.Array]):
+                    def _eval(y: jax.Array) -> jax.Array:
+                        return jnp.concatenate([sc_fn(y), fn_rem(y)], axis=-1)[..., stitch_j]
+
+                    return _eval
+
+                self.chosen_irred_backend = f"star_chord+{rem_backend}"
+                self.eval_irred_fn = _stitch(rem_fn)
+                if rem_pure_fn is not None:
+                    self._eval_irred_pure_fn_cache = self.eval_irred_fn
+                else:
+                    # Defer pure-LAX remainder construction until Hessian/jacfwd/ONNX requests it
+                    self._irr_pure_build_args = (
+                        rem_backend,
+                        rem_pure_args,
+                        sc_fn,
+                        stitch_j,
+                    )
             else:
-                self.chosen_irred_backend = "xla"
-                self.eval_irred_fn = build_xla_scatter_free_irred(
-                    irr_exps_u8, irr_orb_lens, max_irr_deg, dtype
+                backend, fn, pure_fn, pure_args = _build_irred_fallback(
+                    irr_exps_u8, irr_orb_lens, max_irr_deg
                 )
-                self.eval_irred_pure_fn = self.eval_irred_fn
+                self.chosen_irred_backend = backend
+                self.eval_irred_fn = fn
+                if pure_fn is not None:
+                    self._eval_irred_pure_fn_cache = pure_fn
+                else:
+                    # Defer pure-LAX fallback construction until Hessian/jacfwd/ONNX actually requests it
+                    self._irr_pure_build_args = (backend, pure_args, None, None)
         else:
             self.chosen_irred_backend = "none"
             self.eval_irred_fn = None
-            self.eval_irred_pure_fn = None
 
         k_to_irr_slot = {k: slot for slot, k in enumerate(irred_higher)}
 
@@ -1248,6 +1704,25 @@ class CompiledBasisPlan:
             self.raw_to_uniq_j = None
         self.run_to_uniq = jnp.asarray(running_order, dtype=jnp.int32)
 
+    def basis_fingerprint(self) -> str:
+        """Hex SHA-256 digest of the raw flat basis, computed once and cached.
+
+        Covers the ``(M, D)`` shape, the polynomial count, the uint8 exponent
+        matrix and the int32 orbit lengths, so any change to the basis content
+        or ordering produces a different digest.  ``Init`` pays nothing until
+        ``save()`` / ``from_file()`` requests it.
+        """
+        if self._basis_fingerprint is None:
+            h = hashlib.sha256()
+            h.update(
+                f"{self.raw_flat_u8.shape[0]}:{self.raw_flat_u8.shape[1]}:"
+                f"{self.raw_orbit_len.shape[0]}|".encode("ascii")
+            )
+            h.update(np.ascontiguousarray(self.raw_flat_u8, dtype=np.uint8).tobytes())
+            h.update(np.ascontiguousarray(self.raw_orbit_len, dtype=np.int32).tobytes())
+            self._basis_fingerprint = h.hexdigest()
+        return self._basis_fingerprint
+
     # ------------------------------------------------------------------
     # Coordinate -> y / u transformations
     # ------------------------------------------------------------------
@@ -1263,24 +1738,152 @@ class CompiledBasisPlan:
             return r * jnp.asarray(self.inv_neg_alpha, dtype=r.dtype)
         return jnp.asarray(self.ln_alpha, dtype=r.dtype) - jnp.log(r)
 
+    @property
+    def eval_irred_pure_fn(self) -> Optional[Callable[[jax.Array], jax.Array]]:
+        """Lazily built pure-LAX irreducible evaluator for Hessian / jacfwd / ONNX export."""
+        if self._eval_irred_pure_fn_cache is None and self._irr_pure_build_args is not None:
+            with jax.ensure_compile_time_eval():
+                rem_backend, (exps_u8, orb_lens, max_deg, m_tot), sc_fn, stitch_j = (
+                    self._irr_pure_build_args
+                )
+
+                def _build_rem_pure(
+                    rem_b: str, rem_exps: np.ndarray, rem_lens: np.ndarray, rem_max_d: int
+                ) -> Callable[[jax.Array], jax.Array]:
+                    rem_m = int(rem_lens.sum())
+                    if rem_b == "pallas" and rem_m <= 8192:
+                        return build_xla_scatter_free_irred(
+                            rem_exps, rem_lens, rem_max_d, self.dtype
+                        )
+                    return build_pure_lax_chunked_irred(
+                        rem_exps, rem_lens, rem_max_d, self.dtype
+                    )
+
+                # None until a remainder evaluator is built; an eager hybrid arrives with sc_fn set.
+                rem_pure = None
+                if sc_fn is None and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS):
+                    # Small CPU / non-Star-Chord bases skip the eager compile at __init__ but
+                    # still gain pure 2D BLAS contractions for Hessian / jacfwd / ONNX.
+                    lazy_sc = compile_star_chord_irred(
+                        self._dedup_flat_u8,
+                        self._dedup_orbit_len,
+                        exps_u8,
+                        orb_lens,
+                        dtype=self.dtype,
+                    )
+                    if lazy_sc is not None and lazy_sc.n_rem == 0:
+                        self._eval_irred_pure_fn_cache = lazy_sc.eval_fn
+                        return self._eval_irred_pure_fn_cache
+                    if (
+                        lazy_sc is not None
+                        and lazy_sc.n_rem > 0
+                        and lazy_sc.saved_monos
+                        >= max(int(self._PURE_LAX_STAR_CHORD_MIN_MONOS), m_tot // 2)
+                    ):
+                        rem_exps = exps_u8[lazy_sc.rem_rows]
+                        rem_lens = orb_lens[lazy_sc.rem_slots]
+                        rem_max_d = max(1, int(rem_exps.sum(axis=1).max()))
+                        rem_pure = _build_rem_pure(rem_backend, rem_exps, rem_lens, rem_max_d)
+                        sc_fn = lazy_sc.eval_fn
+                        stitch_j = jnp.asarray(lazy_sc.stitch_perm, dtype=jnp.int32)
+
+                if rem_pure is None:
+                    rem_pure = _build_rem_pure(rem_backend, exps_u8, orb_lens, max_deg)
+                if sc_fn is not None:
+                    def _stitched_pure(y: jax.Array) -> jax.Array:
+                        return jnp.concatenate([sc_fn(y), rem_pure(y)], axis=-1)[..., stitch_j]
+
+                    self._eval_irred_pure_fn_cache = _stitched_pure
+                else:
+                    self._eval_irred_pure_fn_cache = rem_pure
+        return self._eval_irred_pure_fn_cache
+
+    @eval_irred_pure_fn.setter
+    def eval_irred_pure_fn(self, fn: Optional[Callable[[jax.Array], jax.Array]]) -> None:
+        self._eval_irred_pure_fn_cache = fn
+        if fn is not None:
+            self._irr_pure_build_args = None
+
+    @property
+    def _gpu_1wave_E_T(self) -> Optional[jax.Array]:
+        """Backward-compatible transposed view (or None when 1-wave is disabled)."""
+        if self._gpu_1wave_E_u8 is None:
+            return None
+        return self._gpu_1wave_E_u8.T
+
+    def _get_gpu_1wave_E(self, dt: Any) -> jax.Array:
+        """Exponent matrix of the GPU 1-wave path in floating dtype ``dt``.
+
+        Tiny bases keep a pre-cast copy in the plan's own dtype, which is
+        returned as is (no runtime ``uint8 -> float`` conversion).  Every
+        other case -- larger bases, or a ``dt`` different from the plan dtype
+        -- casts the uint8 matrix on demand.  The result is identical either way.
+        """
+        cached = self._gpu_1wave_E_dtype
+        if cached is not None and cached.dtype == jnp.dtype(dt):
+            return cached
+        return self._gpu_1wave_E_u8.astype(dt)
+
     def _should_use_gpu_1wave(self, batch_size: int, dt: Any) -> bool:
-        """Return True when single-wave 1-pass evaluation beats multi-kernel ring launch latency on GPU."""
-        if self._gpu_1wave_E_T is None or len(self.compiled_steps) == 0:
+        """Return True when single-wave 1-pass evaluation beats multi-kernel/Pallas launch on GPU."""
+        if self._gpu_1wave_E_u8 is None or self.chosen_irred_backend == "star_chord":
             return False
         m = self.basis_info.num_flat_mono
+        low_compression = self.m_irr_total >= (m // 2)
         if jnp.dtype(dt) == jnp.float32:
-            return batch_size * m < 6_000_000
-        return batch_size * m < 1_000_000
+            if low_compression:
+                if batch_size < 32:
+                    return m <= 25_000
+                return batch_size <= 512 and batch_size * m <= 100_000_000
+            return len(self.compiled_steps) > 0 and batch_size * m < 6_000_000
+        if low_compression:
+            return m <= 25_000 and batch_size * m < 1_000_000
+        return len(self.compiled_steps) > 0 and batch_size * m < 1_000_000
+
+    def _should_use_gpu_1wave_hessian(self, dt: Any) -> bool:
+        """Return True when the B = 1 analytical Hessian is fastest on the 1-wave path.
+
+        Routing only; ``Init`` / ``Desc`` / ``E`` / ``E+F`` keep using
+        ``_should_use_gpu_1wave`` / ``_should_use_gpu_1wave_desc``.
+        """
+        if self._gpu_1wave_E_u8 is None:
+            return False
+        m = self.basis_info.num_flat_mono
+        n_cols = min(3 * self.num_atoms, self.num_dist)
+        is_f32 = jnp.dtype(dt) == jnp.float32
+        if self.chosen_irred_backend == "star_chord":
+            # A single small FP32 GEMM beats ~30 Star-Chord launches; FP64 and
+            # large bases keep the Star-Chord win.
+            return is_f32 and n_cols * m * self.num_dist <= 500_000_000
+        if self.chosen_irred_backend == "xla":
+            return self._should_use_gpu_1wave(1, dt)
+        # Pallas / hybrid backends would otherwise run lax.scan under jax.hessian.
+        return n_cols * m * (4 if is_f32 else 8) <= 512_000_000
+
+    def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:
+        """Return True when small-batch GPU descriptor evaluation beats Pallas launch latency."""
+        if self._gpu_1wave_E_u8 is None or self.chosen_irred_backend == "star_chord":
+            return False
+        m = self.basis_info.num_flat_mono
+        return (
+            m <= 25_000
+            and self.m_irr_total >= (m // 2)
+            and batch_size * m <= 800_000
+        )
 
     # ------------------------------------------------------------------
     # Core Invariant-Ring evaluation & top-degree readout folding
     # ------------------------------------------------------------------
     def _eval_core(self, y: jax.Array, pure_lax: bool = False):
         use_pure = pure_lax or is_export_or_symbolic_tracing(y)
-        # Also fall back to pure-LAX JVP-capable evaluator if forward-mode JVPTracer is passed
-        if not use_pure and self.chosen_irred_backend != "xla":
-            if has_ad_tracer(y) and type(y).__name__ == "JVPTracer":
-                use_pure = True
+        # Also fall back to pure-LAX JVP-capable evaluator if a forward-mode
+        # JVPTracer is present (including inside BatchTracer for jacfwd(vmap)).
+        if (
+            not use_pure
+            and self.chosen_irred_backend not in ("xla", "star_chord+xla")
+            and has_jvp_tracer(y)
+        ):
+            use_pure = True
 
         irred_fn = self.eval_irred_pure_fn if use_pure else self.eval_irred_fn
         p_irr_all = irred_fn(y) if self.has_irred_higher else None
@@ -1299,7 +1902,7 @@ class CompiledBasisPlan:
             init_parts.append(jnp.broadcast_to(d0, batch_shape + (self.n_deg0,)))
         if self.W_deg1 is not None:
             w1 = self.W_deg1.astype(dt) if self.W_deg1.dtype != dt else self.W_deg1
-            init_parts.append(y @ w1)
+            init_parts.append(_mm_hi(y, w1))
         if p_irr_all is not None:
             init_parts.append(p_irr_all)
         p_run = (
@@ -1317,10 +1920,10 @@ class CompiledBasisPlan:
             ri, rj, irr_slots, _, Wp_j, Wi_j = self.compiled_steps[step_idx]
             p_prod = p_run[..., ri] * p_run[..., rj]
             wp = Wp_j.astype(dt) if Wp_j.dtype != dt else Wp_j
-            p_sol_d = p_prod @ wp
+            p_sol_d = _mm_hi(p_prod, wp)
             if Wi_j is not None:
                 wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
-                p_sol_d = p_sol_d + p_irr_all[..., irr_slots] @ wi
+                p_sol_d = p_sol_d + _mm_hi(p_irr_all[..., irr_slots], wi)
             p_run = jnp.concatenate([p_run, p_sol_d], axis=-1)
 
         top_info = None
@@ -1339,15 +1942,47 @@ class CompiledBasisPlan:
         if top_info is not None:
             p_prod, irr_slots, _, Wp_j, Wi_j = top_info
             wp = Wp_j.astype(dt) if Wp_j.dtype != dt else Wp_j
-            p_sol_top = p_prod @ wp
+            p_sol_top = _mm_hi(p_prod, wp)
             if Wi_j is not None:
                 wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
-                p_sol_top = p_sol_top + p_irr_all[..., irr_slots] @ wi
+                p_sol_top = p_sol_top + _mm_hi(p_irr_all[..., irr_slots], wi)
             p_run = jnp.concatenate([p_run, p_sol_top], axis=-1)
         return p_run[..., self.final_perm]
 
+    def _coords_to_u(self, xyz: jax.Array) -> jax.Array:
+        diff = xyz[..., self.idx_i, :] - xyz[..., self.idx_j, :]
+        r = jnp.linalg.norm(diff, axis=-1)
+        return self._r_to_u(r)
+
     def __call__(self, xyz: jax.Array) -> jax.Array:
-        return self.eval_y(self.coords_to_y(xyz))
+        if (
+            self._gpu_1wave_E_u8 is None
+            or self.basis_info.num_flat_mono > 25_000
+            or self.m_irr_total < (self.basis_info.num_flat_mono // 2)
+            or is_export_or_symbolic_tracing(xyz)
+            or has_ad_tracer(xyz)
+        ):
+            return self.eval_y(self.coords_to_y(xyz))
+
+        @custom_batching.custom_vmap
+        def _desc_1d(x1: jax.Array) -> jax.Array:
+            if not has_ad_tracer(x1) and self._should_use_gpu_1wave_desc(1):
+                return self._eval_p_from_u_1wave(self._coords_to_u(x1))
+            return self.eval_y(self.coords_to_y(x1))
+
+        @_desc_1d.def_vmap
+        def _desc_vmap(axis_size, in_b, xb):
+            if not in_b[0]:
+                return _desc_1d(xb), False
+            if (
+                isinstance(axis_size, int)
+                and not has_ad_tracer(xb)
+                and self._should_use_gpu_1wave_desc(axis_size)
+            ):
+                return self._eval_p_from_u_1wave(self._coords_to_u(xb)), True
+            return self.eval_y(self.coords_to_y(xb)), True
+
+        return _desc_1d(xyz)
 
     def prepare_readout_weights(self, A_raw: jax.Array):
         dt = A_raw.dtype
@@ -1372,10 +2007,10 @@ class CompiledBasisPlan:
         A_pre = A_run[:n_pre]
         A_sol = A_run[n_pre:]
         wp = Wp_j.astype(dt) if Wp_j.dtype != dt else Wp_j
-        A_prod_top = wp @ A_sol
+        A_prod_top = _mm_hi(wp, A_sol)
         if Wi_j is not None:
             wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
-            A_pre = A_pre.at[irr_run_idx].add(wi @ A_sol)
+            A_pre = A_pre.at[irr_run_idx].add(_mm_hi(wi, A_sol))
         return ("folded", A_pre, A_prod_top)
 
     def readout_from_y_prepared(
@@ -1385,38 +2020,34 @@ class CompiledBasisPlan:
         if prepared[0] == "direct":
             a_raw = prepared[1]
             a_cast = a_raw.astype(dt) if a_raw.dtype != dt else a_raw
-            return self.eval_y(y, pure_lax=pure_lax) @ a_cast
+            return _mm_hi(self.eval_y(y, pure_lax=pure_lax), a_cast)
         _, A_pre, A_prod_top = prepared
         a_pre = A_pre.astype(dt) if A_pre.dtype != dt else A_pre
         a_top = A_prod_top.astype(dt) if A_prod_top.dtype != dt else A_prod_top
         p_run, top_info, _ = self._eval_core(y, pure_lax=pure_lax)
-        return p_run @ a_pre + top_info[0] @ a_top
+        return _mm_hi(p_run, a_pre) + _mm_hi(top_info[0], a_top)
 
     # ------------------------------------------------------------------
     # GPU Single-Wave 1-Pass + Adaptive Batching for Linear & PIP-NN
     # ------------------------------------------------------------------
     def _eval_p_from_u_1wave(self, u: jax.Array) -> jax.Array:
-        E_T = (
-            self._gpu_1wave_E_T.astype(u.dtype)
-            if self._gpu_1wave_E_T.dtype != u.dtype
-            else self._gpu_1wave_E_T
-        )
-        flat_m = jnp.exp(u @ E_T)
+        E = self._get_gpu_1wave_E(u.dtype)
         if u.ndim == 1:
+            flat_m = jnp.exp(_mm_hi(E, u))
             return jax.ops.segment_sum(
                 flat_m,
                 self._gpu_1wave_seg,
                 num_segments=self.raw_num_poly,
                 indices_are_sorted=True,
             )
-        return jax.vmap(
-            lambda fm: jax.ops.segment_sum(
-                fm,
-                self._gpu_1wave_seg,
-                num_segments=self.raw_num_poly,
-                indices_are_sorted=True,
-            )
-        )(flat_m)
+        # Batched u: (B, D) -> E @ u.T: (M, B) keeps B contiguous for aligned cuBLAS & axis-0 segment_sum
+        flat_m_T = jnp.exp(_mm_hi(E, u.T))
+        return jax.ops.segment_sum(
+            flat_m_T,
+            self._gpu_1wave_seg,
+            num_segments=self.raw_num_poly,
+            indices_are_sorted=True,
+        ).T
 
     def linear_energy(self, xyz: jax.Array, coeffs: jax.Array) -> jax.Array:
         prep = self.prepare_readout_weights(coeffs)
@@ -1427,7 +2058,7 @@ class CompiledBasisPlan:
     ) -> Tuple[jax.Array, jax.Array]:
         if (
             is_export_or_symbolic_tracing(xyz)
-            or self._gpu_1wave_E_T is None
+            or self._gpu_1wave_E_u8 is None
             or has_ad_tracer(xyz, coeffs)
         ):
             prep = self.prepare_readout_weights(coeffs)
@@ -1438,14 +2069,15 @@ class CompiledBasisPlan:
         @custom_batching.custom_vmap
         def _lin_ef_1d(x1: jax.Array) -> Tuple[jax.Array, jax.Array]:
             if self._should_use_gpu_1wave(1, x1.dtype):
-                E_T = (
-                    self._gpu_1wave_E_T.astype(x1.dtype)
-                    if self._gpu_1wave_E_T.dtype != x1.dtype
-                    else self._gpu_1wave_E_T
-                )
+                E = self._get_gpu_1wave_E(x1.dtype)
                 c_flat = coeffs.astype(x1.dtype)[self._gpu_1wave_seg]
                 return self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(uv @ E_T), c_flat)
+                    x1,
+                    lambda uv: jnp.dot(
+                        jnp.exp(_mm_hi(E, uv)),
+                        c_flat,
+                        precision=jax.lax.Precision.HIGHEST,
+                    ),
                 )
             prep = self.prepare_readout_weights(coeffs)
             return self.energy_and_forces(
@@ -1460,20 +2092,26 @@ class CompiledBasisPlan:
             if isinstance(axis_size, int) and self._should_use_gpu_1wave(
                 axis_size, xb.dtype
             ):
-                E_T = (
-                    self._gpu_1wave_E_T.astype(xb.dtype)
-                    if self._gpu_1wave_E_T.dtype != xb.dtype
-                    else self._gpu_1wave_E_T
-                )
+                E = self._get_gpu_1wave_E(xb.dtype)
                 c_flat = coeffs.astype(xb.dtype)[self._gpu_1wave_seg]
                 fn1 = lambda x1: self._energy_and_forces_from_u(
-                    x1, lambda uv: jnp.dot(jnp.exp(uv @ E_T), c_flat)
+                    x1,
+                    lambda uv: jnp.dot(
+                        jnp.exp(_mm_hi(E, uv)),
+                        c_flat,
+                        precision=jax.lax.Precision.HIGHEST,
+                    ),
                 )
                 v_b, f_b = jax.vmap(fn1)(xb)
                 return (v_b, f_b), (True, True)
+            use_sc_pure = (
+                isinstance(axis_size, int)
+                and self.chosen_irred_backend == "star_chord"
+                and axis_size >= int(self._GPU_STAR_CHORD_MIN_BATCH)
+            )
             prep = self.prepare_readout_weights(coeffs)
             fn_ring = lambda x1: self.energy_and_forces(
-                x1, lambda yv: self.readout_from_y_prepared(yv, prep)
+                x1, lambda yv: self.readout_from_y_prepared(yv, prep, pure_lax=use_sc_pure)
             )
             v_b, f_b = jax.vmap(fn_ring)(xb)
             return (v_b, f_b), (True, True)
@@ -1511,7 +2149,7 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        g_xyz = s_inc @ (pair_w[:, None] * diff)
+        g_xyz = _mm_hi(s_inc, pair_w[:, None] * diff)
         return V, -g_xyz
 
     def _energy_and_forces_from_u(
@@ -1534,7 +2172,7 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        g_xyz = s_inc @ ((g_u * du_dr_over_r)[:, None] * diff)
+        g_xyz = _mm_hi(s_inc, (g_u * du_dr_over_r)[:, None] * diff)
         return V, -g_xyz
 
     def energy_forces_and_hessian_from_y(
@@ -1577,13 +2215,13 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        forces = -(s_inc @ ((g_y * dy_dr_over_r)[:, None] * diff))
+        forces = -_mm_hi(s_inc, (g_y * dy_dr_over_r)[:, None] * diff)
 
         du = dy_dr[:, None] * u_vec
         J_yx = (s_inc.T[:, :, None] * du[:, None, :]).reshape(
             self.num_dist, 3 * self.num_atoms
         )
-        H_cart = J_yx.T @ (H_y @ J_yx)
+        H_cart = _mm_hi(J_yx.T, _mm_hi(H_y, J_yx))
 
         c_iso = g_y * dy_dr_over_r
         c_aniso = g_y * (d2y_dr2 - dy_dr_over_r)
@@ -1591,9 +2229,13 @@ class CompiledBasisPlan:
         B_pair = c_iso[:, None, None] * eye3 + c_aniso[:, None, None] * (
             u_vec[:, :, None] * u_vec[:, None, :]
         )
-        geom_blocks = jnp.einsum("ad,bd,dpq->apbq", s_inc, s_inc, B_pair).reshape(
-            3 * self.num_atoms, 3 * self.num_atoms
-        )
+        geom_blocks = jnp.einsum(
+            "ad,bd,dpq->apbq",
+            s_inc,
+            s_inc,
+            B_pair,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(3 * self.num_atoms, 3 * self.num_atoms)
         return V, forces, H_cart + geom_blocks
 
     def energy_forces_and_hessian_from_u_1wave(
@@ -1637,13 +2279,13 @@ class CompiledBasisPlan:
             if self.S_inc.dtype != xyz.dtype
             else self.S_inc
         )
-        forces = -(s_inc @ ((g_u * du_dr_over_r)[:, None] * diff))
+        forces = -_mm_hi(s_inc, (g_u * du_dr_over_r)[:, None] * diff)
 
         du = du_dr[:, None] * u_vec
         J_ux = (s_inc.T[:, :, None] * du[:, None, :]).reshape(
             self.num_dist, 3 * self.num_atoms
         )
-        H_cart = J_ux.T @ (H_u @ J_ux)
+        H_cart = _mm_hi(J_ux.T, _mm_hi(H_u, J_ux))
 
         c_iso = g_u * du_dr_over_r
         c_aniso = g_u * (d2u_dr2 - du_dr_over_r)
@@ -1651,7 +2293,11 @@ class CompiledBasisPlan:
         B_pair = c_iso[:, None, None] * eye3 + c_aniso[:, None, None] * (
             u_vec[:, :, None] * u_vec[:, None, :]
         )
-        geom_blocks = jnp.einsum("ad,bd,dpq->apbq", s_inc, s_inc, B_pair).reshape(
-            3 * self.num_atoms, 3 * self.num_atoms
-        )
+        geom_blocks = jnp.einsum(
+            "ad,bd,dpq->apbq",
+            s_inc,
+            s_inc,
+            B_pair,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(3 * self.num_atoms, 3 * self.num_atoms)
         return V, forces, H_cart + geom_blocks

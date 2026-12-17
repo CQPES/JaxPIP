@@ -27,10 +27,23 @@ Convert an MSA `.BAS` file to JaxPIP JSON format:
 ```bash
 $ jaxpip bas2json /path/to/MSA.BAS [/path/to/jaxpip.json | /path/to/jaxpip.json.gz] [--gz]
 ```
-Show basis information:
+
+Generate an MSA PIP basis directly (no `.BAS` / MSA binary required):
 
 ```bash
-$ jaxpip show [/path/to/jaxpip.json | /path/to/jaxpip.json.gz]
+$ jaxpip gen --mol 2_1 --degree 5 [/path/to/basis.json] [--gz]
+$ jaxpip gen --mol 4_1 --degree 3 --npz [/path/to/basis.npz]
+```
+
+`--mol` gives the atom counts per element (e.g. `2_1` for H2O, `4_1` for CH4).
+With `--npz` (or an output path ending in `.npz`), the basis is written as a
+compressed flat `.npz` holding `B` (uint8 exponent matrix) and `s` (int32
+segment ids); otherwise the default `.json` / `.json.gz` behavior is unchanged.
+
+Show basis information (`.json`, `.json.gz`, or `.npz`):
+
+```bash
+$ jaxpip show [/path/to/jaxpip.json | /path/to/jaxpip.json.gz | /path/to/basis.npz]
 ```
 
 ### Python API
@@ -55,7 +68,30 @@ descriptor = PolynomialDescriptor.from_file(
     alpha=1.0,
     dtype=jnp.float64,
 )
+```
 
+`PolynomialDescriptor.from_file` also accepts a flat `.npz` basis (keys `B` /
+`s`, or `basis_matrix` / `poly_seg_ids`), loaded directly without expanding the
+nested basis list:
+
+```python
+descriptor = PolynomialDescriptor.from_file(
+    "basis.npz",
+    alpha=1.0,
+    dtype=jnp.float64,
+)
+```
+
+A flat `(B, s)` basis already in memory can be consumed with
+`PolynomialDescriptor.from_flat`, skipping the nested-list flattening entirely:
+
+```python
+# B: (M, D) integer exponent matrix, values in [0, 255], D = N * (N - 1) / 2
+# s: (M,) non-decreasing segment ids covering 0 .. P - 1 contiguously
+descriptor = PolynomialDescriptor.from_flat(B, s, alpha=1.0, dtype=jnp.float64)
+```
+
+```python
 # Example 1. Build a linear model
 coeffs = jnp.array(np.loadtxt("coeff.dat"))  # linear fitting coefficients
 model = PolynomialLinearModel(
@@ -122,6 +158,9 @@ network = PolynomialNeuralNetwork.from_file(
 
 Checkpoint loading reconstructs the descriptor from the saved `alpha`,
 `decay_kernel`, and `dtype` values, then restores the fitted parameters.
+New checkpoints also record a `basis_sha256` fingerprint of the basis; loading
+verifies it against the supplied basis file and raises `ValueError` on a
+mismatch. Older checkpoints without the field still load unchanged.
 
 ### ASE Interface
 

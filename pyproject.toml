@@ -18,7 +18,12 @@ classifiers = [
 ]
 
 
-dependencies = []
+dependencies = ["jax", "equinox", "numpy"]
+
+[project.optional-dependencies]
+ase = ["ase"]
+onnx = ["jax2onnx"]
+dev = ["pytest", "chex"]
 
 [project.scripts]
 jaxpip = "jaxpip.cli.entries:main"

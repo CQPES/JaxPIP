@@ -56,7 +56,7 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 │   ├── basis/
 │   │   ├── __init__.py               # load_basis, get_basis_info, flatten_basis
 │   │   └── msa.py                    # Pure-Python MSA 2.0.1 basis generator
-│   ├── cli/entries.py                # `jaxpip` CLI: gen, bas2json, show
+│   ├── cli/entries.py                # `jaxpip` CLI: gen, bas2json, convert, show
 │   ├── descriptor/
 │   │   ├── polynomial_descriptor.py  # PolynomialDescriptor (JSON, .npz, from_flat)
 │   │   ├── _plan.py                  # CompiledBasisPlan, ring, Pallas, CPU scan, 1-wave, AD

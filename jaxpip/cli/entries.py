@@ -52,6 +52,21 @@ def main() -> None:
         help="Compress with gzip",
     )
 
+    convert_parser = subparsers.add_parser(
+        "convert",
+        help="Convert a basis file between .BAS, .json, .json.gz, and .npz",
+    )
+
+    convert_parser.add_argument(
+        "input_file",
+        help="Input basis file (.BAS, .json, .json.gz, or .npz)",
+    )
+
+    convert_parser.add_argument(
+        "output_file",
+        help="Output basis file (.json, .json.gz, or .npz)",
+    )
+
     show_parser = subparsers.add_parser(
         "show",
         help="Show JaxPIP basis info",
@@ -121,6 +136,16 @@ def main() -> None:
 
         basis_info = get_basis_info(basis_set)
 
+        print(basis_info)
+    elif args.command == "convert":
+        from jaxpip.utils import convert_basis
+
+        basis_info = convert_basis(
+            input_file=args.input_file,
+            output_file=args.output_file,
+        )
+
+        print(f"Converted JaxPIP basis: {args.output_file}")
         print(basis_info)
     elif args.command == "show":
         if args.basis_file.endswith(".npz"):

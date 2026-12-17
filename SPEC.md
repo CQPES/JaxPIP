@@ -94,6 +94,7 @@ Any change to basis content, shape, or polynomial ordering alters the digest. Bo
 - **CLI** (`jaxpip` entry point):
   - `jaxpip gen --mol COUNTS --degree D [OUT] [--gz | --npz]`
   - `jaxpip bas2json BAS_FILE [JSON_FILE] [--gz]`
+  - `jaxpip convert INPUT_FILE OUTPUT_FILE` (`.BAS`/`.json`/`.json.gz`/`.npz` -> `.json`/`.json.gz`/`.npz`)
   - `jaxpip show BASIS_FILE` (`.json`, `.json.gz`, `.npz`)
 
 ### 4.2 Checkpoint Format (`.eqx`)

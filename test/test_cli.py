@@ -97,3 +97,81 @@ def test_gen_npz_and_show_roundtrip(capsys, tmp_path):
     run_cli(capsys, ["gen", "--mol", "2_1", "--degree", "5", out_json])
     with open(out_json) as f:
         assert json.load(f) == basis
+
+
+def test_convert_all_formats_and_roundtrips(capsys, tmp_path):
+    """convert handles .BAS, .json, .json.gz, and .npz with identical fingerprints."""
+    import gzip
+
+    import numpy as np
+
+    from jaxpip.basis.msa import generate
+    from jaxpip.descriptor import PolynomialDescriptor
+
+    basis = generate((2, 1), 4)
+    bas_path = tmp_path / "MOL_2_1_4.BAS"
+    lines = []
+    for orb_id, orb in enumerate(basis):
+        for mono in orb:
+            lines.append(f"{orb_id} 1 : {' '.join(str(x) for x in mono)}\n")
+    bas_path.write_text("".join(lines))
+
+    # .BAS -> .npz, .BAS -> .json.gz, .json.gz -> .npz, .npz -> .json, .npz -> .json.gz, .json -> .npz
+    npz_from_bas = str(tmp_path / "from_bas.npz")
+    gz_from_bas = str(tmp_path / "from_bas.json.gz")
+    npz_from_gz = str(tmp_path / "from_gz.npz")
+    json_from_npz = str(tmp_path / "from_npz.json")
+    gz_from_npz = str(tmp_path / "from_npz.json.gz")
+    npz_from_json = str(tmp_path / "from_json.npz")
+    npz_from_npz = str(tmp_path / "from_npz.npz")
+
+    out = run_cli(capsys, ["convert", str(bas_path), npz_from_bas])
+    assert "num_atoms=3" in out and f"num_poly={len(basis)}" in out
+    run_cli(capsys, ["convert", str(bas_path), gz_from_bas])
+    run_cli(capsys, ["convert", gz_from_bas, npz_from_gz])
+    run_cli(capsys, ["convert", npz_from_bas, json_from_npz])
+    run_cli(capsys, ["convert", npz_from_bas, gz_from_npz])
+    run_cli(capsys, ["convert", json_from_npz, npz_from_json])
+    run_cli(capsys, ["convert", npz_from_bas, npz_from_npz])
+
+    with open(json_from_npz) as f:
+        assert json.load(f) == basis
+    with gzip.open(gz_from_npz, "rt") as f:
+        assert json.load(f) == basis
+
+    ref_fp = PolynomialDescriptor.from_file(gz_from_bas)._plan.basis_fingerprint()
+    for path in (
+        npz_from_bas,
+        npz_from_gz,
+        json_from_npz,
+        gz_from_npz,
+        npz_from_json,
+        npz_from_npz,
+    ):
+        desc = PolynomialDescriptor.from_file(path)
+        assert desc._plan.basis_fingerprint() == ref_fp
+        if path.endswith(".npz"):
+            with np.load(path, allow_pickle=False) as z:
+                assert set(z.files) == {"B", "s"}
+                assert z["B"].dtype == np.uint8
+                assert z["s"].dtype == np.int32
+
+    # Alternate .npz key naming converts cleanly back to JSON.
+    alt_npz = str(tmp_path / "alt.npz")
+    with np.load(npz_from_bas, allow_pickle=False) as z:
+        np.savez(alt_npz, basis_matrix=z["B"], poly_seg_ids=z["s"])
+    json_from_alt = str(tmp_path / "from_alt.json")
+    run_cli(capsys, ["convert", alt_npz, json_from_alt])
+    with open(json_from_alt) as f:
+        assert json.load(f) == basis
+
+    # Existing bas2json command remains backward-compatible.
+    legacy_gz = str(tmp_path / "legacy.json.gz")
+    run_cli(capsys, ["bas2json", str(bas_path), legacy_gz, "--gz"])
+    assert PolynomialDescriptor.from_file(legacy_gz)._plan.basis_fingerprint() == ref_fp
+
+    # Unsupported formats fail clearly.
+    with pytest.raises(ValueError, match="Unsupported input basis format"):
+        run_cli(capsys, ["convert", str(tmp_path / "x.txt"), npz_from_bas])
+    with pytest.raises(ValueError, match="Unsupported output basis format"):
+        run_cli(capsys, ["convert", npz_from_bas, str(tmp_path / "x.npy")])

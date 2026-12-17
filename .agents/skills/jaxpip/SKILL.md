@@ -55,6 +55,9 @@ jaxpip gen --mol 4_1 --degree 5 CH4_d5.npz --npz     # fast compressed flat (B, 
 # Convert a legacy MSA .BAS file to JaxPIP JSON
 jaxpip bas2json MOL_4_1_5.BAS CH4_d5.json.gz --gz
 
+# Convert between .BAS, .json, .json.gz, and compressed .npz
+jaxpip convert CH4_d5.json.gz CH4_d5.npz
+
 # Inspect any .json, .json.gz, or .npz basis
 jaxpip show CH4_d5.npz
 ```

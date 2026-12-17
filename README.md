@@ -28,6 +28,13 @@ Convert an MSA `.BAS` file to JaxPIP JSON format:
 $ jaxpip bas2json /path/to/MSA.BAS [/path/to/jaxpip.json | /path/to/jaxpip.json.gz] [--gz]
 ```
 
+Convert between `.BAS`, `.json`, `.json.gz`, and `.npz` formats:
+
+```bash
+$ jaxpip convert /path/to/input.json.gz /path/to/output.npz
+$ jaxpip convert /path/to/MSA.BAS /path/to/output.npz
+```
+
 Generate an MSA PIP basis directly (no `.BAS` / MSA binary required):
 
 ```bash

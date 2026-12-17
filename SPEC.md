@@ -86,7 +86,7 @@ Any change to basis content, shape, or polynomial ordering alters the digest. Bo
   - Fields (frozen leaf layout): `descriptor` (static), `layers: eqx.nn.Sequential`, `scaler: FeatureScaler`, `dtype` (static), `_hidden_layers` (static), `_activation_name` (static).
   - `FeatureScaler(eqx.Module)`: `p_min`, `p_max`, `V_min`, `V_max`, `eps=1e-12`; evaluates rescaling via pre-divided FMA (`p * scale + offset`).
   - Supported built-in activations: `"tanh"` (`eqx.nn.Lambda(jax.nn.tanh)`) and `"isru"` (`ISRU`).
-  - Methods: `update_scaler(p_all, V_all)`, `get_energy(xyz)`, `get_energy_and_forces(xyz)`, `get_hessian(xyz)`, `save(model_file)`, `from_file(basis_file, model_file)`.
+  - Methods: `update_scaler(p_all, V_all)`, `get_energy(xyz)`, `get_energy_and_forces(xyz)`, `get_hessian(xyz)`, `save(model_file)`, `from_file(basis_file, model_file, activation=None)`. For checkpoints saved with a custom callable/module activation (`"custom"`), callers pass the matching `activation` to `from_file`.
 - **`JaxPIPCalculator(ase.calculators.calculator.Calculator)`** (`jaxpip.interface`, optional `ase`):
   - `__init__(model, to_angstrom=1.0, to_eV=1.0, **kwargs)`
   - Implements `"energy"`, `"forces"`, and `"hessian"` (`get_hessian(atoms)`).
@@ -159,8 +159,15 @@ Every lazy cache creating JAX arrays (`eval_irred_pure_fn`, `PolynomialDescripto
 
 - Production ONNX export uses `jax2onnx.to_onnx(..., enable_double_precision=True)` and must produce a **strictly `TensorProto.DOUBLE` graph** (no `TensorProto.FLOAT` inputs, outputs, initializers, constants, or `Cast` nodes) matching JAX FP64 to `rtol = 1e-12, atol = 1e-12`.
 - Must support both single-configuration `(N, 3)` and dynamic-batch `("B", N, 3)` export for `PolynomialDescriptor`, `PolynomialLinearModel` (`E` and `E+F`), and `PolynomialNeuralNetwork` (`E` and `E+F`, both `tanh` and `ISRU`) across all backends (`xla`, `star_chord`, `pure_lax` flat and chunked scan).
-- `c_api/jaxpip.h` exposes three `extern "C"` symbols implemented identically by `c_api/jaxpip_ort.cpp` (ONNX Runtime) and `c_api/jaxpip_ov.cpp` (OpenVINO), with Fortran bindings in `c_api/jaxpip_mod.f90`:
-  - `void init_jaxpip_model(const char* model_path);`
-  - `void eval_jaxpip_model(const double* coords, const int* num_atoms, double* energy, double* forces);`
-  - `void finalize_jaxpip_model();`
+- `c_api/jaxpip.h` exposes `extern "C"` symbols implemented identically by `c_api/jaxpip_ort.cpp` (ONNX Runtime) and `c_api/jaxpip_ov.cpp` (OpenVINO), with Fortran bindings in `c_api/jaxpip_mod.f90`:
+  - Status-returning API (returns `0` / `JAXPIP_OK` on success, non-zero error code on failure; rolls back partial allocations on error):
+    - `int init_jaxpip_model_status(const char* model_path);`
+    - `int eval_jaxpip_model_status(const double* coords, const int* num_atoms, double* energy, double* forces);`
+    - `int jaxpip_is_initialized(void);`
+    - `int jaxpip_last_error_code(void);`
+    - `const char* jaxpip_last_error_message(void);`
+  - Backward-compatible legacy void wrappers:
+    - `void init_jaxpip_model(const char* model_path);`
+    - `void eval_jaxpip_model(const double* coords, const int* num_atoms, double* energy, double* forces);`
+    - `void finalize_jaxpip_model(void);`
 - The C API expects a single-configuration double-precision `(N, 3) -> (scalar E, (N, 3) F)` ONNX model.

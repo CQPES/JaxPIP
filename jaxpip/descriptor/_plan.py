@@ -950,6 +950,60 @@ def build_cpu_chunked_scan_irred(
     return call_any
 
 
+def _validate_alpha(alpha: Any) -> float:
+    """Validate that ``alpha`` is a finite strictly positive real number."""
+    if isinstance(alpha, bool):
+        raise ValueError(f"alpha must be a finite positive number, got {alpha!r}")
+    try:
+        val = float(alpha)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"alpha must be a finite positive number, got {alpha!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"alpha must be finite and strictly positive (> 0), got {alpha!r}"
+        )
+    return val
+
+
+def _validate_nested_basis(
+    basis_set: InvariantBasis,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Validate a nested ``InvariantBasis`` via ``_validate_flat_basis`` and
+    return ``(raw_flat_u8, raw_orbit_len)``."""
+    if isinstance(basis_set, (str, bytes)) or not hasattr(basis_set, "__len__"):
+        raise ValueError(
+            f"basis_set must be a non-empty sequence of polynomial orbits, got {type(basis_set).__name__}"
+        )
+    raw_num_poly = len(basis_set)
+    if raw_num_poly < 1:
+        raise ValueError("basis_set must contain at least 1 polynomial orbit")
+
+    raw_orbit_len = np.empty(raw_num_poly, dtype=np.int32)
+    for i, orb in enumerate(basis_set):
+        if isinstance(orb, (str, bytes)) or not hasattr(orb, "__len__"):
+            raise ValueError(
+                f"basis_set[{i}] must be a non-empty sequence of monomials"
+            )
+        n_orb = len(orb)
+        if n_orb < 1:
+            raise ValueError(
+                f"basis_set[{i}] must contain at least 1 monomial"
+            )
+        raw_orbit_len[i] = n_orb
+
+    rows = list(itertools.chain.from_iterable(basis_set))
+    try:
+        raw_arr = np.asarray(rows)
+    except ValueError as exc:
+        raise ValueError(
+            "All monomials in basis_set must have identical length"
+        ) from exc
+
+    seg = np.repeat(np.arange(raw_num_poly, dtype=np.int32), raw_orbit_len)
+    B_u8, _ = _validate_flat_basis(raw_arr, seg)
+    return B_u8, raw_orbit_len
+
+
 def _validate_flat_basis(
     basis_matrix: Any, poly_seg_ids: Any
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -1097,15 +1151,7 @@ class CompiledBasisPlan:
         dtype: Any = jnp.float64,
         min_saved_monos: int = 256,
     ) -> None:
-        # Fast C-level flattening into compact uint8!
-        raw_num_poly = len(basis_set)
-        num_dist = len(basis_set[0][0])
-        raw_orbit_len = np.fromiter(
-            (len(orb) for orb in basis_set), dtype=np.int32, count=raw_num_poly
-        )
-        raw_flat_u8 = np.asarray(
-            list(itertools.chain.from_iterable(basis_set)), dtype=np.uint8
-        )
+        raw_flat_u8, raw_orbit_len = _validate_nested_basis(basis_set)
         self._init_from_flat(
             raw_flat_u8, raw_orbit_len, alpha, decay_kernel, dtype, min_saved_monos
         )
@@ -1160,9 +1206,10 @@ class CompiledBasisPlan:
         ``raw_flat_u8`` is ``(M, D)`` uint8 and ``raw_orbit_len`` ``(P,)`` int32
         with ``raw_orbit_len.sum() == M``; both must already be validated.
         """
-        self.alpha = float(alpha)
-        self.inv_neg_alpha = -1.0 / float(alpha)
-        self.ln_alpha = math.log(float(alpha)) if float(alpha) > 0.0 else float("nan")
+        alpha_val = _validate_alpha(alpha)
+        self.alpha = alpha_val
+        self.inv_neg_alpha = -1.0 / alpha_val
+        self.ln_alpha = math.log(alpha_val)
         self.decay_kernel = decay_kernel
         self.dtype = dtype
 

@@ -1,6 +1,6 @@
 import json
 import os
-from typing import List, Literal, Tuple, Union
+from typing import Any, List, Literal, Optional, Tuple, Union
 
 import equinox as eqx
 import jax
@@ -103,7 +103,7 @@ class PolynomialNeuralNetwork(eqx.Module):
         self.descriptor = descriptor
         self._hidden_layers = hidden_layers
         self._activation_name = (
-            activation if isinstance(activation, str) else "custom"
+            activation.lower() if isinstance(activation, str) else "custom"
         )
 
         _dtype = descriptor.dtype
@@ -212,6 +212,7 @@ class PolynomialNeuralNetwork(eqx.Module):
         cls,
         basis_file: str,
         model_file: str,
+        activation: Optional[Any] = None,
     ) -> "PolynomialNeuralNetwork":
         basis_file = os.path.abspath(basis_file)
         model_file = os.path.abspath(model_file)
@@ -236,11 +237,36 @@ class PolynomialNeuralNetwork(eqx.Module):
                         f"loaded basis_sha256={loaded_sha256})."
                     )
 
+            saved_activation = hyperparams["activation"]
+            if activation is not None:
+                if (
+                    isinstance(saved_activation, str)
+                    and saved_activation.lower() != "custom"
+                    and isinstance(activation, str)
+                    and activation.lower() != saved_activation.lower()
+                ):
+                    raise ValueError(
+                        "Checkpoint activation mismatch: saved with "
+                        f"{saved_activation!r}, got {activation!r}."
+                    )
+                resolved_activation = activation
+            elif (
+                isinstance(saved_activation, str)
+                and saved_activation.lower() == "custom"
+            ):
+                raise ValueError(
+                    "Checkpoint was saved with a custom activation ('custom'); "
+                    "pass the matching activation callable/module via "
+                    "PolynomialNeuralNetwork.from_file(..., activation=...)."
+                )
+            else:
+                resolved_activation = saved_activation
+
             skeleton = cls(
                 descriptor=descriptor,
                 hidden_layers=hyperparams["hidden_layers"],
                 key=jax.random.PRNGKey(114514),
-                activation=hyperparams["activation"],
+                activation=resolved_activation,
             )
 
             model = eqx.tree_deserialise_leaves(f, skeleton)

@@ -5,63 +5,30 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <string>
 
 static ov::Core* ov_core = nullptr;
 static ov::CompiledModel* ov_compiled_model = nullptr;
 static ov::InferRequest* ov_infer_request = nullptr;
 
-extern "C" {
+static int last_error_code = JAXPIP_OK;
+static std::string last_error_message;
 
-void init_jaxpip_model(const char* model_path)
+static void clear_last_error()
 {
-    if (ov_compiled_model != nullptr) {
-        return;
-    }
-
-    try {
-        ov_core = new ov::Core();
-        std::shared_ptr<ov::Model> model = ov_core->read_model(model_path);
-
-        ov::AnyMap config = {
-            ov::inference_num_threads(1),
-            ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)
-        };
-
-        ov_compiled_model = new ov::CompiledModel(ov_core->compile_model(model, "CPU", config));
-        ov_infer_request = new ov::InferRequest(ov_compiled_model->create_infer_request());
-
-        std::cout << "JaxPIP ONNX model loaded successfully (backend: OpenVINO)." << std::endl;
-    } catch (const std::exception& e) {
-        std::cerr << "OpenVINO initialization error: " << e.what() << std::endl;
-    }
+    last_error_code = JAXPIP_OK;
+    last_error_message.clear();
 }
 
-void eval_jaxpip_model(const double* coords, const int* num_atoms, double* energy, double* forces)
+static int set_last_error(int code, const std::string& msg)
 {
-    if (!ov_infer_request) {
-        std::cerr << "Error: Model not initialized! Call init_jaxpip_model first." << std::endl;
-        return;
-    }
-
-    size_t n_atoms = static_cast<size_t>(*num_atoms);
-    size_t tensor_size = n_atoms * 3;
-
-    ov::Shape input_shape = { n_atoms, 3 };
-    ov::Tensor input_tensor(ov::element::f64, input_shape, const_cast<double*>(coords));
-
-    ov_infer_request->set_input_tensor(0, input_tensor);
-    ov_infer_request->infer();
-
-    ov::Tensor energy_tensor = ov_infer_request->get_output_tensor(0);
-    const double* out_energy = energy_tensor.data<double>();
-    *energy = out_energy[0];
-
-    ov::Tensor forces_tensor = ov_infer_request->get_output_tensor(1);
-    const double* out_forces = forces_tensor.data<double>();
-    std::memcpy(forces, out_forces, tensor_size * sizeof(double));
+    last_error_code = code;
+    last_error_message = msg;
+    std::cerr << msg << std::endl;
+    return code;
 }
 
-void finalize_jaxpip_model()
+static void release_ov_resources()
 {
     if (ov_infer_request) {
         delete ov_infer_request;
@@ -77,4 +44,124 @@ void finalize_jaxpip_model()
     }
 }
 
+extern "C" {
+
+int init_jaxpip_model_status(const char* model_path)
+{
+    if (ov_infer_request != nullptr) {
+        clear_last_error();
+        return JAXPIP_OK;
+    }
+
+    if (model_path == nullptr || model_path[0] == '\0') {
+        return set_last_error(
+            JAXPIP_ERR_INVALID_ARG,
+            "OpenVINO initialization error: model_path must be a non-empty string.");
+    }
+
+    try {
+        ov_core = new ov::Core();
+        std::shared_ptr<ov::Model> model = ov_core->read_model(model_path);
+
+        ov::AnyMap config = {
+            ov::inference_num_threads(1),
+            ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)
+        };
+
+        ov_compiled_model = new ov::CompiledModel(ov_core->compile_model(model, "CPU", config));
+        ov_infer_request = new ov::InferRequest(ov_compiled_model->create_infer_request());
+
+        clear_last_error();
+        std::cout << "JaxPIP ONNX model loaded successfully (backend: OpenVINO)." << std::endl;
+        return JAXPIP_OK;
+    } catch (const std::exception& e) {
+        release_ov_resources();
+        return set_last_error(
+            JAXPIP_ERR_INIT_FAILED,
+            std::string("OpenVINO initialization error: ") + e.what());
+    } catch (...) {
+        release_ov_resources();
+        return set_last_error(
+            JAXPIP_ERR_INIT_FAILED,
+            "OpenVINO initialization error: unknown exception.");
+    }
+}
+
+void init_jaxpip_model(const char* model_path)
+{
+    (void)init_jaxpip_model_status(model_path);
+}
+
+int eval_jaxpip_model_status(const double* coords, const int* num_atoms, double* energy, double* forces)
+{
+    if (!ov_infer_request) {
+        return set_last_error(
+            JAXPIP_ERR_NOT_INITIALIZED,
+            "Error: Model not initialized! Call init_jaxpip_model first.");
+    }
+
+    if (coords == nullptr || num_atoms == nullptr || energy == nullptr || forces == nullptr || *num_atoms <= 0) {
+        return set_last_error(
+            JAXPIP_ERR_INVALID_ARG,
+            "OpenVINO evaluation error: invalid arguments (null pointer or num_atoms <= 0).");
+    }
+
+    try {
+        size_t n_atoms = static_cast<size_t>(*num_atoms);
+        size_t tensor_size = n_atoms * 3;
+
+        ov::Shape input_shape = { n_atoms, 3 };
+        ov::Tensor input_tensor(ov::element::f64, input_shape, const_cast<double*>(coords));
+
+        ov_infer_request->set_input_tensor(0, input_tensor);
+        ov_infer_request->infer();
+
+        ov::Tensor energy_tensor = ov_infer_request->get_output_tensor(0);
+        const double* out_energy = energy_tensor.data<double>();
+        *energy = out_energy[0];
+
+        ov::Tensor forces_tensor = ov_infer_request->get_output_tensor(1);
+        const double* out_forces = forces_tensor.data<double>();
+        std::memcpy(forces, out_forces, tensor_size * sizeof(double));
+
+        clear_last_error();
+        return JAXPIP_OK;
+    } catch (const std::exception& e) {
+        return set_last_error(
+            JAXPIP_ERR_EVAL_FAILED,
+            std::string("OpenVINO evaluation error: ") + e.what());
+    } catch (...) {
+        return set_last_error(
+            JAXPIP_ERR_EVAL_FAILED,
+            "OpenVINO evaluation error: unknown exception.");
+    }
+}
+
+void eval_jaxpip_model(const double* coords, const int* num_atoms, double* energy, double* forces)
+{
+    (void)eval_jaxpip_model_status(coords, num_atoms, energy, forces);
+}
+
+int jaxpip_is_initialized(void)
+{
+    return (ov_infer_request != nullptr) ? 1 : 0;
+}
+
+int jaxpip_last_error_code(void)
+{
+    return last_error_code;
+}
+
+const char* jaxpip_last_error_message(void)
+{
+    return last_error_message.c_str();
+}
+
+void finalize_jaxpip_model(void)
+{
+    release_ov_resources();
+    clear_last_error();
+}
+
 } // extern "C"
+

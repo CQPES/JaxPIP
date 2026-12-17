@@ -156,3 +156,62 @@ def test_batched_forces_match_loop(lin_model, water_batch):
         _, f_single = lin_model.get_energy_and_forces(water_batch[i])
         chex.assert_trees_all_close(batched[1][i], f_single)
 
+
+def test_nn_custom_activation_save_load_roundtrip(water_desc, tmp_path):
+    import json
+    import equinox as eqx
+
+    basis_file = tmp_path / "basis.json"
+    basis_file.write_text(json.dumps(WATER_BASIS))
+    rng = np.random.default_rng(21)
+    xyzs = jnp.asarray(WATER_XYZ[None] + rng.normal(0, 0.1, (8, 3, 3)))
+    p_all = jax.vmap(water_desc)(xyzs)
+    v_all = jnp.linspace(-1.0, 1.0, 8)
+
+    class ScaledSwish(eqx.Module):
+        beta: jax.Array
+
+        def __call__(self, x):
+            return x * jax.nn.sigmoid(self.beta * x)
+
+    for tag, act_factory in (
+        ("callable", lambda: jax.nn.silu),
+        ("lambda", lambda: eqx.nn.Lambda(jax.nn.gelu)),
+        ("module", lambda: ScaledSwish(beta=jnp.asarray(1.75))),
+    ):
+        model = PolynomialNeuralNetwork(
+            descriptor=water_desc,
+            hidden_layers=[4, 4],
+            key=jax.random.PRNGKey(7),
+            activation=act_factory(),
+        ).update_scaler(p_all, v_all)
+        assert model._activation_name == "custom"
+
+        ckpt = model.save(str(tmp_path / f"nn_{tag}.eqx"))
+
+        # Omitting activation on a custom checkpoint must raise a clear ValueError.
+        with pytest.raises(ValueError, match="custom activation"):
+            PolynomialNeuralNetwork.from_file(str(basis_file), ckpt)
+
+        # Passing the matching custom activation restores weights & outputs exactly.
+        loaded = PolynomialNeuralNetwork.from_file(
+            str(basis_file),
+            ckpt,
+            activation=act_factory(),
+        )
+        e1, f1 = jax.vmap(model.get_energy_and_forces)(xyzs)
+        e2, f2 = jax.vmap(loaded.get_energy_and_forces)(xyzs)
+        chex.assert_trees_all_close(e1, e2, atol=1e-14)
+        chex.assert_trees_all_close(f1, f2, atol=1e-14)
+
+    # Mismatched built-in activation string raises ValueError.
+    tanh_model = PolynomialNeuralNetwork(
+        descriptor=water_desc,
+        hidden_layers=[4],
+        key=jax.random.PRNGKey(8),
+        activation="tanh",
+    ).update_scaler(p_all, v_all)
+    tanh_ckpt = tanh_model.save(str(tmp_path / "nn_tanh.eqx"))
+    with pytest.raises(ValueError, match="activation mismatch"):
+        PolynomialNeuralNetwork.from_file(str(basis_file), tanh_ckpt, activation="isru")
+

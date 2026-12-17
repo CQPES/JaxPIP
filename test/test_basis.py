@@ -74,3 +74,22 @@ def test_descriptor_reproducible_across_instances():
     d2 = PolynomialDescriptor(basis_set=WATER_BASIS, alpha=1.0)
     xyz = jnp.asarray(WATER_XYZ)
     chex.assert_trees_all_close(d1(xyz), d2(xyz))
+
+
+def test_get_basis_info_exact_isqrt_and_validation():
+    # Valid triangular D = N*(N-1)/2
+    info_10 = get_basis_info([[[0] * 45]])
+    assert info_10.num_atoms == 10
+    assert info_10.num_poly == 1
+    assert info_10.num_flat_mono == 1
+    assert info_10.max_degree == 0
+
+    # Invalid basis / orbit / non-triangular D must raise ValueError
+    with pytest.raises(ValueError):
+        get_basis_info([])
+    with pytest.raises(ValueError):
+        get_basis_info([[]])
+    with pytest.raises(ValueError):
+        get_basis_info([[[0, 0]]])  # D=2 is not N*(N-1)/2
+    with pytest.raises(ValueError):
+        get_basis_info([[[]]])  # D=0 is invalid

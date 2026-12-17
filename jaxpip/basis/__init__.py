@@ -1,5 +1,6 @@
 import gzip
 import json
+import math
 from typing import List, Tuple
 
 from jaxpip.types import BasisInfo, InvariantBasis
@@ -21,11 +22,19 @@ def load_basis(
 def get_basis_info(
     basis_set: InvariantBasis,
 ) -> BasisInfo:
+    if not basis_set or any(not orb for orb in basis_set):
+        raise ValueError("basis_set must be a non-empty list of non-empty orbits")
+
     num_poly = len(basis_set)
     num_flat_mono = sum(len(b) for b in basis_set)
 
     num_dist = len(basis_set[0][0])
-    num_atoms = int((1 + (1 + 8 * num_dist) ** 0.5) / 2)
+    root = math.isqrt(1 + 8 * num_dist)
+    if num_dist < 1 or root * root != 1 + 8 * num_dist:
+        raise ValueError(
+            f"Each monomial must have D = N * (N - 1) / 2 entries, got D = {num_dist}"
+        )
+    num_atoms = (1 + root) // 2
     max_degree = max(sum(m) for b in basis_set for m in b)
 
     return BasisInfo(

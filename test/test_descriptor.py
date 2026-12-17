@@ -103,3 +103,38 @@ def test_alpha_scales_the_kernel(water_desc):
     p1 = np.asarray(water_desc(xyz))
     p2 = np.asarray(d2(xyz))
     np.testing.assert_allclose(np.sqrt(p1[2]), p2[2], atol=1e-13)
+
+
+@pytest.mark.parametrize("bad_alpha", [0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False])
+def test_invalid_alpha_rejected(bad_alpha):
+    B = np.asarray([m for orb in WATER_BASIS for m in orb], dtype=np.uint8)
+    s = np.repeat(np.arange(len(WATER_BASIS), dtype=np.int32), [len(o) for o in WATER_BASIS])
+
+    with pytest.raises(ValueError, match="alpha"):
+        PolynomialDescriptor(WATER_BASIS, alpha=bad_alpha)
+    with pytest.raises(ValueError, match="alpha"):
+        PolynomialDescriptor.from_flat(B, s, alpha=bad_alpha)
+
+
+def test_nested_basis_validation_matches_from_flat(tmp_path):
+    import json
+
+    bad_cases = [
+        [],                                # empty basis
+        [[]],                              # empty orbit
+        [[[0, 0, 0]], []],                 # empty second orbit
+        [[[0, 0, 0]], [[1, 0]]],           # ragged monomial lengths
+        [[[0, 0]]],                        # D=2 is not N*(N-1)/2
+        [[[-1, 0, 0]]],                    # negative exponent
+        [[[256, 0, 0]]],                   # exceeds uint8 max 255
+        [[[0.5, 0.0, 0.0]]],               # non-integer exponent
+        [[[True, False, False]]],          # bool exponent
+    ]
+    for idx, bad in enumerate(bad_cases):
+        with pytest.raises(ValueError):
+            PolynomialDescriptor(bad, alpha=1.0)
+
+        p = tmp_path / f"bad_{idx}.json"
+        p.write_text(json.dumps(bad))
+        with pytest.raises(RuntimeError, match="Failed to load basis file"):
+            PolynomialDescriptor.from_file(str(p), alpha=1.0)

@@ -6,7 +6,12 @@ from jax import numpy as jnp
 import numpy as np
 
 from jaxpip.basis import load_basis
-from jaxpip.descriptor._plan import CompiledBasisPlan, _validate_flat_basis
+from jaxpip.descriptor._plan import (
+    CompiledBasisPlan,
+    _validate_alpha,
+    _validate_flat_basis,
+    _validate_nested_basis,
+)
 from jaxpip.descriptor.kernel import kernel_morse, kernel_reciprocal
 from jaxpip.types import InvariantBasis
 
@@ -48,6 +53,8 @@ class PolynomialDescriptor:
 
         if decay_kernel not in ("morse", "reciprocal"):
             raise KeyError(f"Unsupported decay_kernel: {decay_kernel!r}")
+
+        alpha = _validate_alpha(alpha)
 
         self.dtype = dtype
         self.alpha = alpha
@@ -173,14 +180,20 @@ class PolynomialDescriptor:
 
         try:
             basis_set = load_basis(basis_file)
+            basis_matrix, orbit_len = _validate_nested_basis(basis_set)
+            poly_seg_ids = np.repeat(
+                np.arange(orbit_len.shape[0], dtype=np.int32), orbit_len
+            )
         except Exception as e:
-            raise RuntimeError(f"Failed to load basis file: {e}")
+            raise RuntimeError(f"Failed to load basis file: {e}") from e
 
-        return cls(
-            basis_set=basis_set,
+        return cls.from_flat(
+            basis_matrix,
+            poly_seg_ids,
             alpha=alpha,
             decay_kernel=decay_kernel,
             dtype=dtype,
+            _prevalidated=True,
         )
 
     @classmethod
@@ -224,6 +237,8 @@ class PolynomialDescriptor:
             )
         if decay_kernel not in ("morse", "reciprocal"):
             raise KeyError(f"Unsupported decay_kernel: {decay_kernel!r}")
+
+        alpha = _validate_alpha(alpha)
 
         self = cls.__new__(cls)
         self.dtype = dtype

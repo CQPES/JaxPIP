@@ -153,7 +153,7 @@ def main() -> None:
 
             import numpy as np
 
-            from jaxpip.descriptor._plan import _validate_flat_basis
+            from jaxpip.descriptor._validation import _validate_flat_basis
             from jaxpip.types import BasisInfo
 
             with np.load(args.basis_file, allow_pickle=False) as z:

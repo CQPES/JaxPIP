@@ -9,7 +9,7 @@ from jax import numpy as jnp
 import numpy as np
 
 from jaxpip.descriptor import PolynomialDescriptor
-from jaxpip.descriptor._plan import (
+from jaxpip.descriptor._backends import (
     _mm_hi,
     has_ad_tracer,
     is_export_or_symbolic_tracing,

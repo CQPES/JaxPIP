@@ -6,8 +6,8 @@ from jax import numpy as jnp
 import numpy as np
 
 from jaxpip.basis import load_basis
-from jaxpip.descriptor._plan import (
-    CompiledBasisPlan,
+from jaxpip.descriptor._plan import CompiledBasisPlan
+from jaxpip.descriptor._validation import (
     _validate_alpha,
     _validate_flat_basis,
     _validate_nested_basis,

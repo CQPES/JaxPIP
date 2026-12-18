@@ -59,8 +59,13 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 │   ├── cli/entries.py                # `jaxpip` CLI: gen, bas2json, convert, show
 │   ├── descriptor/
 │   │   ├── polynomial_descriptor.py  # PolynomialDescriptor (JSON, .npz, from_flat)
-│   │   ├── _plan.py                  # CompiledBasisPlan, ring, Pallas, CPU scan, 1-wave, AD
-│   │   ├── _star_chord.py            # O(N^3) Hub-Spoke-Chord contraction compiler
+│   │   ├── _validation.py            # Basis validation and exact orbit hashing
+│   │   ├── _backends.py              # Tracing, HIGHEST matmul, XLA/scan evaluators
+│   │   ├── _ring.py                  # Exact sparse invariant-ring reduction
+│   │   ├── _pallas.py                # Pallas-Triton and adaptive GPU routing
+│   │   ├── _star_chord_symbolic.py   # Atom blocks and symbolic orbit compiler
+│   │   ├── _star_chord.py            # Contraction constants, evaluator, and compiler
+│   │   ├── _plan.py                  # CompiledBasisPlan orchestration and AD
 │   │   └── kernel.py                 # Reference Morse / reciprocal kernels (HIGHEST precision)
 │   ├── model/
 │   │   ├── linear.py                 # PolynomialLinearModel + .eqx save/from_file

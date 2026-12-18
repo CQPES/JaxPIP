@@ -112,7 +112,7 @@ On `from_file(basis_file, model_file)`:
 
 ## 5. Multi-Backend Inference Engine (`CompiledBasisPlan`)
 
-`CompiledBasisPlan` (`jaxpip/descriptor/_plan.py`) compiles a validated `(raw_flat_u8, raw_orbit_len)` basis once at initialization and routes evaluation across compile-time-selected backends.
+`CompiledBasisPlan` (`jaxpip/descriptor/_plan.py`) compiles a validated `(raw_flat_u8, raw_orbit_len)` basis once at initialization and routes evaluation across compile-time-selected backends. Its private implementation is a strict dependency DAG: `_validation.py` and `_backends.py` are leaf helpers; `_ring.py`, `_pallas.py`, and `_star_chord_symbolic.py` build on them; `_star_chord.py` owns contraction compilation and evaluation; `_plan.py` orchestrates these stages and owns analytical forces/Hessians. `_plan.py` retains private-symbol re-exports for backward compatibility, while production consumers import the canonical helper modules directly.
 
 ### 5.1 Algebraic Compilation Pipeline
 
@@ -135,7 +135,7 @@ Remaining higher-degree irreducible orbits ($M_{\text{irr}}$ monomials across $N
 
 ### 5.3 GPU Single-Wave (`1-wave`) Routing
 
-For GPU bases with $M \le 400{,}000$, `CompiledBasisPlan` stores compact row-major `(M, D) uint8` (`_gpu_1wave_E_u8`, plus a pre-cast FP64 copy when $M \le 20{,}000$ and `dtype == float64`). Small-wavefront `E+F`, small low-compression descriptor calls, and eligible $B = 1$ analytical Hessians (`_should_use_gpu_1wave_hessian`) route to single-pass $u$-space evaluation (`exp(E @ u)`) to avoid multi-kernel launch latency.
+For GPU bases with $M \le 400{,}000$, `CompiledBasisPlan` stores compact row-major `(M, D) uint8` (`_gpu_1wave_E_u8`, plus a pre-cast FP64 copy when $M \le 20{,}000$ and `dtype == float64`). Small-wavefront `E+F`, small low-compression descriptor calls, fragmented short-orbit low-compression bases (average irreducible orbit size $< 32$, where 32-lane Pallas tiles suffer heavy zero-padding and low-$D$ backward atomic contention, bounded by $B \le 512$ and $B \cdot M \le 90{,}000{,}000$), and eligible $B = 1$ analytical Hessians (`_should_use_gpu_1wave_hessian`) route to single-pass $u$-space evaluation (`exp(E @ u)`) to avoid multi-kernel launch latency.
 
 ### 5.4 Analytical Distance-Space Forces & Hessian
 

@@ -56,7 +56,7 @@ def bas2json(
 
 
 def _load_flat_npz(npz_file: str) -> tuple[np.ndarray, np.ndarray]:
-    from jaxpip.descriptor._plan import _validate_flat_basis
+    from jaxpip.descriptor._validation import _validate_flat_basis
 
     with np.load(npz_file, allow_pickle=False) as z:
         keys = z.files
@@ -76,7 +76,7 @@ def convert_basis(
 ) -> BasisInfo:
     """Convert a JaxPIP basis file between ``.BAS``, ``.json``, ``.json.gz``, and ``.npz``."""
     from jaxpip.basis import flatten_basis, load_basis
-    from jaxpip.descriptor._plan import _validate_flat_basis
+    from jaxpip.descriptor._validation import _validate_flat_basis
 
     in_lower = input_file.lower()
     out_lower = output_file.lower()

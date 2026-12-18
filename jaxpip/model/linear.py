@@ -7,7 +7,7 @@ import jax
 from jax import numpy as jnp
 
 from jaxpip.descriptor import PolynomialDescriptor
-from jaxpip.descriptor._plan import _mm_hi
+from jaxpip.descriptor._backends import _mm_hi
 
 
 class PolynomialLinearModel(eqx.Module):

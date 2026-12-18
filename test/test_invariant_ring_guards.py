@@ -216,3 +216,40 @@ def test_low_compression_star_chord_rejected_eager_and_lazy(monkeypatch):
     assert lazy.star_chord_plan is None
     assert lazy.eval_irred_pure_fn is not None
     assert lazy.star_chord_plan is None
+
+
+def test_fragmented_short_orbit_gpu_1wave_routing():
+    """Short-orbit low-compression bases (avg_irr_orb < 32) route to GPU 1-wave within VRAM cap."""
+    from types import SimpleNamespace
+
+    plan = PolynomialDescriptor(generate((3, 2), 4), dtype=jnp.float64)._plan
+    plan._gpu_1wave_E_u8 = jnp.zeros((1,), dtype=jnp.uint8)
+    plan._gpu_1wave_seg = jnp.zeros((1,), dtype=jnp.int32)
+    plan.chosen_irred_backend = "pallas"
+
+    # ABCDE d8: 43,758 singletons -> both b=1 and b=512 use 1-wave; b=4096 stays bounded on Pallas.
+    plan.basis_info = SimpleNamespace(num_flat_mono=43_758)
+    plan.m_irr_total = 43_758
+    plan.n_irr_orbits = 43_758
+    assert plan._should_use_gpu_1wave(1, jnp.float64) is True
+    assert plan._should_use_gpu_1wave(512, jnp.float64) is True
+    assert plan._should_use_gpu_1wave(4096, jnp.float64) is False
+    assert plan._should_use_gpu_1wave_desc(512) is True
+
+    # A4BCD d6: 296,010 monos, 13,743 short irr orbits (avg 16.9) -> b=1 uses 1-wave, b=512 stays on Pallas.
+    plan.basis_info = SimpleNamespace(num_flat_mono=296_010)
+    plan.m_irr_total = 231_787
+    plan.n_irr_orbits = 13_743
+    assert plan._should_use_gpu_1wave(1, jnp.float64) is True
+    assert plan._should_use_gpu_1wave(1, jnp.float32) is True
+    assert plan._should_use_gpu_1wave(512, jnp.float64) is False
+    assert plan._should_use_gpu_1wave_desc(1) is True
+    assert plan._should_use_gpu_1wave_desc(512) is False
+
+    # Long-orbit low-compression basis (avg_irr_orb >= 32) stays on Pallas for M > 25k.
+    plan.basis_info = SimpleNamespace(num_flat_mono=200_000)
+    plan.m_irr_total = 199_000
+    plan.n_irr_orbits = 1_000
+    assert plan._should_use_gpu_1wave(1, jnp.float64) is False
+    assert plan._should_use_gpu_1wave(512, jnp.float64) is False
+    assert plan._should_use_gpu_1wave_desc(1) is False

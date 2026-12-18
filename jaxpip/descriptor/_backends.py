@@ -1,0 +1,484 @@
+"""Tracing, HIGHEST-precision matmul, and pure-JAX irreducible evaluators."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Callable, Optional
+
+import equinox as eqx
+import jax
+from jax import custom_batching
+from jax import numpy as jnp
+import numpy as np
+
+# Snapshot before jax2onnx monkeypatches these entry points.
+_ORIG_EQX_LINEAR_CALL = eqx.nn.Linear.__call__
+_ORIG_JNP_MATMUL = jnp.matmul
+
+
+
+def is_export_or_symbolic_tracing(arr: jax.Array) -> bool:
+    """Return True during jax2onnx conversion or symbolic shape export."""
+    if eqx.nn.Linear.__call__ is not _ORIG_EQX_LINEAR_CALL:
+        return True
+    return any(not isinstance(d, int) for d in arr.shape)
+
+
+def has_ad_tracer(*arrays: Any) -> bool:
+    """Return True if any array (or nested BatchTracer payload) carries an AD tracer."""
+    for a in arrays:
+        cur = a
+        for _ in range(6):
+            tname = type(cur).__name__
+            if tname in ("JVPTracer", "GradTracer", "LinearizeTracer"):
+                return True
+            if tname == "BatchTracer" and hasattr(cur, "val"):
+                cur = cur.val
+            else:
+                break
+    return False
+
+
+def has_jvp_tracer(*arrays: Any) -> bool:
+    """Return True if any array (or nested BatchTracer payload) carries a JVPTracer."""
+    for a in arrays:
+        cur = a
+        for _ in range(6):
+            tname = type(cur).__name__
+            if tname == "JVPTracer":
+                return True
+            if tname == "BatchTracer" and hasattr(cur, "val"):
+                cur = cur.val
+            else:
+                break
+    return False
+
+
+def _mm_hi(a: jax.Array, b: jax.Array) -> jax.Array:
+    """Matmul pinned to HIGHEST precision so Tensor Core GPUs cannot drop to TF32.
+
+    Calls the pre-monkeypatch ``jnp.matmul`` so ``jax2onnx``'s ``JnpMatmulPlugin``
+    (whose vmap batch rule mishandles 1D x 2D matmuls) is bypassed and JAX
+    lowers directly to ``lax.dot_general`` with ``Precision.HIGHEST``.
+    """
+    return _ORIG_JNP_MATMUL(a, b, precision=jax.lax.Precision.HIGHEST)
+
+
+@jax.custom_vjp
+def _mm_hi_export_safe(a: jax.Array, b: jax.Array) -> jax.Array:
+    """HIGHEST-precision matmul whose VJP emits only standard (1, 0) contractions.
+
+    Avoids ``dot_general(..., dimension_numbers=(((0,), (0,)), ...))`` in
+    reverse-mode AD of two-variable matmuls, which ``jax2onnx``'s Gemm fast-path
+    miscompiles without ``transA=1``.
+    """
+    return _mm_hi(a, b)
+
+
+def _mm_hi_export_safe_fwd(a: jax.Array, b: jax.Array):
+    return _mm_hi(a, b), (a, b)
+
+def _mm_hi_export_safe_bwd(res, dz: jax.Array):
+    a, b = res
+    da = _mm_hi(dz, jnp.swapaxes(b, -1, -2))
+    db = _mm_hi(jnp.swapaxes(a, -1, -2), dz)
+    return da, db
+
+
+def _extract_factors_fast(flat_exps_u8: np.ndarray, max_deg: int) -> np.ndarray:
+    """Vectorized extraction of (max_deg, M) 1-based distance indices (0 = pad 1.0)."""
+    n_mono, _ = flat_exps_u8.shape
+    max_deg = max(1, int(max_deg))
+    if n_mono == 0:
+        return np.zeros((max_deg, 0), dtype=np.int32)
+    mono_idx, dist_idx = np.nonzero(flat_exps_u8)
+    if mono_idx.size == 0:
+        return np.zeros((max_deg, n_mono), dtype=np.int32)
+    counts = flat_exps_u8[mono_idx, dist_idx].astype(np.int32)
+    rep_mono = np.repeat(mono_idx, counts)
+    rep_dist1 = np.repeat(dist_idx.astype(np.int32) + 1, counts)
+    mono_totals = np.bincount(mono_idx, weights=counts, minlength=n_mono).astype(
+        np.int32
+    )
+    starts = np.zeros(n_mono, dtype=np.int32)
+    np.cumsum(mono_totals[:-1], out=starts[1:])
+    slots = np.arange(rep_mono.size, dtype=np.int32) - starts[rep_mono]
+    factor_mat = np.zeros((max_deg, n_mono), dtype=np.int32)
+    factor_mat[slots, rep_mono] = rep_dist1
+    return factor_mat
+
+
+def build_xla_scatter_free_irred(
+    exps_u8: np.ndarray,
+    orb_lens: np.ndarray,
+    max_deg: int,
+    dtype: Any,
+) -> Callable[[jax.Array], jax.Array]:
+    """Gather-multiply forward (zero exp) + Euler BLAS matmul custom_jvp (zero scatter_add).
+
+    Supports arbitrary batch dimensions, symbolic ONNX export shapes, jvp/jacfwd,
+    vjp/grad, and higher-order Hessian differentiation.
+    """
+    factors = _extract_factors_fast(exps_u8, max_deg)
+    factor_rows = tuple(
+        jnp.asarray(factors[c], dtype=jnp.int32) for c in range(factors.shape[0])
+    )
+    E_irr = jnp.asarray(exps_u8, dtype=dtype)
+    m_total = int(exps_u8.shape[0])
+    n_orb = int(orb_lens.size)
+    W_irr_mono = np.zeros((m_total, n_orb), dtype=np.float64)
+    c0 = 0
+    for slot, length in enumerate(orb_lens):
+        W_irr_mono[c0 : c0 + int(length), slot] = 1.0
+        c0 += int(length)
+    W_irr_j = jnp.asarray(W_irr_mono, dtype=dtype)
+
+    @jax.custom_jvp
+    def eval_monos(y: jax.Array) -> jax.Array:
+        batch_shape = y.shape[:-1]
+        y_pad = jnp.concatenate(
+            [jnp.ones(batch_shape + (1,), dtype=y.dtype), y], axis=-1
+        )
+        m = y_pad[..., factor_rows[0]]
+        for f_row in factor_rows[1:]:
+            m = m * y_pad[..., f_row]
+        return m
+
+    @eval_monos.defjvp
+    def _eval_monos_jvp(primals, tangents):
+        (y,) = primals
+        (dy,) = tangents
+        m = eval_monos(y)
+        safe_y = jnp.where(y != 0.0, y, jnp.ones_like(y))
+        rel_dy = jnp.where(y != 0.0, dy / safe_y, jnp.zeros_like(dy))
+        E_cast = E_irr.astype(y.dtype) if E_irr.dtype != y.dtype else E_irr
+        dm = m * _mm_hi(rel_dy, E_cast.T)
+        return m, dm
+
+    def eval_orbits(y: jax.Array) -> jax.Array:
+        W_cast = W_irr_j.astype(y.dtype) if W_irr_j.dtype != y.dtype else W_irr_j
+        return _mm_hi(eval_monos(y), W_cast)
+
+    return eval_orbits
+
+
+_PURE_LAX_FLAT_MAX_MONOS: int = 32_768
+
+
+def build_pure_lax_chunked_irred(
+    exps_u8: np.ndarray,
+    orb_lens: np.ndarray,
+    max_deg: int,
+    dtype: Any,
+    chunk_m: int = 4096,
+    flat_max_monos: Optional[int] = None,
+) -> Callable[[jax.Array], jax.Array]:
+    """Pure-LAX chunked scan fallback for higher-order AD (Hessian/jacfwd) and ONNX export
+    on massive bases (> 8192 irreducible monomials) without allocating (B, M_irr).
+
+    Bases with at most ``_PURE_LAX_FLAT_MAX_MONOS`` monomials skip the ``lax.scan`` chunk
+    loop, the chunk padding and the unsorted ``segment_sum``: one flat gather-product and a
+    sorted ``segment_sum`` (``flat_seg`` is non-decreasing by construction)."""
+    m_total = int(exps_u8.shape[0])
+    num_dist = int(exps_u8.shape[1])
+    n_orb = int(orb_lens.size)
+    max_deg = max(1, int(max_deg))
+    flat_limit = _PURE_LAX_FLAT_MAX_MONOS if flat_max_monos is None else int(flat_max_monos)
+
+    if 0 < m_total <= flat_limit:
+        flat_fac = jnp.asarray(_extract_factors_fast(exps_u8, max_deg), dtype=jnp.int32)
+        flat_seg = jnp.asarray(
+            np.repeat(np.arange(n_orb, dtype=np.int32), orb_lens), dtype=jnp.int32
+        )
+
+        def eval_flat(y: jax.Array) -> jax.Array:
+            dt = y.dtype
+            batch_shape = y.shape[:-1]
+            y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+            m = y_pad[..., flat_fac[0]]
+            for c in range(1, max_deg):
+                m = m * y_pad[..., flat_fac[c]]
+            out_front = jax.ops.segment_sum(
+                jnp.moveaxis(m, -1, 0),
+                flat_seg,
+                num_segments=n_orb,
+                indices_are_sorted=True,
+            )
+            return jnp.moveaxis(out_front, 0, -1)
+
+        return eval_flat
+
+    n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
+    pad_m = n_chunks * chunk_m
+
+    factors = _extract_factors_fast(exps_u8, max_deg)
+    fac_pad = np.zeros((max_deg, pad_m), dtype=np.int32)
+    seg_pad = np.full(pad_m, n_orb, dtype=np.int32)
+    valid_pad = np.zeros(pad_m, dtype=np.bool_)
+    if m_total > 0:
+        fac_pad[:, :m_total] = factors
+        seg_pad[:m_total] = np.repeat(np.arange(n_orb, dtype=np.int32), orb_lens)
+        valid_pad[:m_total] = True
+
+    fac_chunks = jnp.asarray(
+        fac_pad.T.reshape(n_chunks, chunk_m, max_deg), dtype=jnp.int32
+    )
+    seg_chunks = jnp.asarray(seg_pad.reshape(n_chunks, chunk_m), dtype=jnp.int32)
+    val_chunks = jnp.asarray(valid_pad.reshape(n_chunks, chunk_m), dtype=dtype)
+
+    def _eval_scan_fwd_only(y: jax.Array) -> jax.Array:
+        dt = y.dtype
+        batch_shape = y.shape[:-1]
+        y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+
+        def body(acc, item):
+            f_blk, seg_blk, v_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            m = y_pad[..., f_blk[:, 0]] * v_cast
+            for c in range(1, max_deg):
+                m = m * y_pad[..., f_blk[:, c]]
+            return acc.at[..., seg_blk].add(m), None
+
+        acc0 = jnp.zeros(batch_shape + (n_orb + 1,), dtype=dt)
+        out, _ = jax.lax.scan(body, acc0, (fac_chunks, seg_chunks, val_chunks))
+        return out[..., :n_orb]
+
+    @jax.custom_vjp
+    def _eval_scan_export(y: jax.Array) -> jax.Array:
+        return _eval_scan_fwd_only(y)
+
+    def _eval_scan_export_fwd(y: jax.Array):
+        return _eval_scan_fwd_only(y), y
+
+    def _eval_scan_export_bwd(y: jax.Array, gp: jax.Array):
+        # Forward-order scan over independent chunks so jax2onnx (which does not
+        # support reverse=True scans in VJP) can export E+F on massive bases.
+        dt = y.dtype
+        batch_shape = y.shape[:-1]
+        y_pad = jnp.concatenate([jnp.ones(batch_shape + (1,), dtype=dt), y], axis=-1)
+        gp_pad = jnp.concatenate(
+            [gp, jnp.zeros(batch_shape + (1,), dtype=dt)], axis=-1
+        )
+
+        def body_bwd(gy_pad_acc, item):
+            f_blk, seg_blk, v_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            vs = [y_pad[..., f_blk[:, c]] for c in range(max_deg)]
+            prefs = [None] * max_deg
+            prefs[0] = gp_pad[..., seg_blk] * v_cast
+            for c in range(1, max_deg):
+                prefs[c] = prefs[c - 1] * vs[c - 1]
+            suff = jnp.ones(batch_shape + (chunk_m,), dtype=dt)
+            gy_acc = gy_pad_acc
+            for c in range(max_deg - 1, -1, -1):
+                contrib = prefs[c] * suff
+                gy_acc = gy_acc.at[..., f_blk[:, c]].add(contrib)
+                suff = suff * vs[c]
+            return gy_acc, None
+
+        gy0_pad = jnp.zeros(batch_shape + (num_dist + 1,), dtype=dt)
+        gy_pad, _ = jax.lax.scan(
+            body_bwd, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+        )
+        return (gy_pad[..., 1:],)
+
+    _eval_scan_export.defvjp(_eval_scan_export_fwd, _eval_scan_export_bwd)
+
+    def eval_fn(y: jax.Array) -> jax.Array:
+        if is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y):
+            return _eval_scan_export(y)
+        return _eval_scan_fwd_only(y)
+
+    return eval_fn
+
+
+def build_cpu_chunked_scan_irred(
+    exps_u8: np.ndarray,
+    orb_lens: np.ndarray,
+    max_deg: int,
+    dtype: Any,
+    chunk_m: int = 4096,
+    sparse_bwd: Optional[bool] = None,
+) -> Callable[[jax.Array], jax.Array]:
+    """Memory-bounded CPU evaluator for medium-to-massive irreducible bases.
+
+    - B == 1: flat 1D gather-product + sorted segment_sum (zero scan/cast overhead).
+    - B > 1: batch-last (CHUNK_M, B) SIMD segment_sum forward; backward uses
+      BLAS GEMM for compact D (<= 128) and sparse SIMD prefix-suffix segment_sum
+      for large D (> 128) to avoid >95% zero-multiply waste (< 50 MB RAM).
+    """
+    m_total = int(exps_u8.shape[0])
+    n_orb = int(orb_lens.size)
+    num_dist = int(exps_u8.shape[1])
+    max_deg = max(1, int(max_deg))
+    if chunk_m == 4096 and 0 < m_total <= 6144:
+        chunk_m = m_total
+    n_chunks = max(1, (m_total + chunk_m - 1) // chunk_m)
+    pad_m = n_chunks * chunk_m
+    use_sparse_bwd = (
+        (num_dist > 36 * max_deg) if sparse_bwd is None else bool(sparse_bwd)
+    )
+
+    factors = _extract_factors_fast(exps_u8, max_deg)
+    fac_pad = np.zeros((max_deg, pad_m), dtype=np.int32)
+    seg_pad = np.full(pad_m, n_orb, dtype=np.int32)
+    valid_pad = np.zeros(pad_m, dtype=np.bool_)
+    if m_total > 0:
+        fac_pad[:, :m_total] = factors
+        seg_pad[:m_total] = np.repeat(np.arange(n_orb, dtype=np.int32), orb_lens)
+        valid_pad[:m_total] = True
+
+    fac_chunks = jnp.asarray(
+        fac_pad.T.reshape(n_chunks, chunk_m, max_deg), dtype=jnp.int32
+    )
+    seg_chunks = jnp.asarray(seg_pad.reshape(n_chunks, chunk_m), dtype=jnp.int32)
+    val_chunks = jnp.asarray(valid_pad.reshape(n_chunks, chunk_m), dtype=dtype)
+
+    if not use_sparse_bwd:
+        exp_pad = np.zeros((pad_m, num_dist), dtype=np.uint8)
+        if m_total > 0:
+            exp_pad[:m_total] = exps_u8
+        exp_chunks = jnp.asarray(
+            exp_pad.reshape(n_chunks, chunk_m, num_dist), dtype=np.uint8
+        )
+    else:
+        exp_chunks = None
+
+    flat_fac_rows = tuple(jnp.asarray(factors[c], dtype=jnp.int32) for c in range(max_deg))
+    flat_seg_j = (
+        jnp.asarray(np.repeat(np.arange(n_orb, dtype=np.int32), orb_lens), dtype=jnp.int32)
+        if m_total > 0
+        else jnp.zeros(0, dtype=jnp.int32)
+    )
+
+    def fwd_2d(y_2d: jax.Array) -> jax.Array:
+        B = y_2d.shape[0]
+        dt = y_2d.dtype
+        if B == 1 and m_total <= 2_097_152:
+            yp1 = jnp.concatenate([jnp.ones((1,), dtype=dt), y_2d[0]], axis=0)
+            m1 = yp1[flat_fac_rows[0]]
+            for f_r in flat_fac_rows[1:]:
+                m1 = m1 * yp1[f_r]
+            return jax.ops.segment_sum(
+                m1, flat_seg_j, num_segments=n_orb, indices_are_sorted=True
+            )[None, :]
+
+        y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
+
+        def body(acc_T, item):
+            f_blk, seg_blk, v_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            m_T = y_pad_T[f_blk[:, 0]] * v_cast[:, None]
+            for c in range(1, max_deg):
+                m_T = m_T * y_pad_T[f_blk[:, c]]
+            part_T = jax.ops.segment_sum(m_T, seg_blk, num_segments=n_orb + 1)
+            return acc_T + part_T[:n_orb], None
+
+        acc0 = jnp.zeros((n_orb, B), dtype=dt)
+        out_T, _ = jax.lax.scan(body, acc0, (fac_chunks, seg_chunks, val_chunks))
+        return out_T.T
+
+    def bwd_2d(y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+        B = y_2d.shape[0]
+        dt = y_2d.dtype
+        if B == 1 and m_total <= 2_097_152:
+            yp1 = jnp.concatenate([jnp.ones((1,), dtype=dt), y_2d[0]], axis=0)
+            gp1 = gp_2d[0, flat_seg_j]
+            vs = [yp1[f_r] for f_r in flat_fac_rows]
+            prefs = [None] * max_deg
+            prefs[0] = gp1
+            for c in range(1, max_deg):
+                prefs[c] = prefs[c - 1] * vs[c - 1]
+            suff = jnp.ones_like(gp1)
+            gy_pad = jnp.zeros(num_dist + 1, dtype=dt)
+            for c in range(max_deg - 1, -1, -1):
+                contrib = prefs[c] * suff
+                gy_pad = gy_pad + jax.ops.segment_sum(
+                    contrib, flat_fac_rows[c], num_segments=num_dist + 1
+                )
+                suff = suff * vs[c]
+            return gy_pad[1:][None, :]
+
+        y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
+        gp_pad_T = jnp.concatenate([gp_2d.T, jnp.zeros((1, B), dtype=dt)], axis=0)
+
+        if use_sparse_bwd:
+            def body_sparse(gy_pad_acc, item):
+                f_blk, seg_blk, v_blk = item
+                v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+                vs = [y_pad_T[f_blk[:, c]] for c in range(max_deg)]
+                prefs = [None] * max_deg
+                prefs[0] = gp_pad_T[seg_blk] * v_cast[:, None]
+                for c in range(1, max_deg):
+                    prefs[c] = prefs[c - 1] * vs[c - 1]
+                suff = jnp.ones((chunk_m, B), dtype=dt)
+                gy_acc = gy_pad_acc
+                for c in range(max_deg - 1, -1, -1):
+                    contrib = prefs[c] * suff
+                    gy_acc = gy_acc + jax.ops.segment_sum(
+                        contrib, f_blk[:, c], num_segments=num_dist + 1
+                    )
+                    suff = suff * vs[c]
+                return gy_acc, None
+
+            gy0_pad = jnp.zeros((num_dist + 1, B), dtype=dt)
+            gy_pad, _ = jax.lax.scan(
+                body_sparse, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+            )
+            return gy_pad[1:].T
+
+        def body(gy_T_acc, item):
+            f_blk, seg_blk, v_blk, e_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            m_T = y_pad_T[f_blk[:, 0]] * v_cast[:, None]
+            for c in range(1, max_deg):
+                m_T = m_T * y_pad_T[f_blk[:, c]]
+            gm_T = gp_pad_T[seg_blk] * m_T
+            return gy_T_acc + _mm_hi(e_blk.astype(dt).T, gm_T), None
+
+        gy0_T = jnp.zeros((num_dist, B), dtype=dt)
+        gy_y_T, _ = jax.lax.scan(
+            body, gy0_T, (fac_chunks, seg_chunks, val_chunks, exp_chunks)
+        )
+        safe_y = jnp.where(y_2d != 0.0, y_2d, jnp.ones_like(y_2d))
+        return jnp.where(y_2d != 0.0, gy_y_T.T / safe_y, jnp.zeros_like(y_2d))
+
+    @custom_batching.custom_vmap
+    def fwd_1d(y_1d: jax.Array) -> jax.Array:
+        return fwd_2d(y_1d[None, :])[0]
+
+    @fwd_1d.def_vmap
+    def _fwd_vmap(axis_size, in_b, y_b):
+        if not in_b[0]:
+            return fwd_1d(y_b), False
+        return fwd_2d(y_b), True
+
+    @custom_batching.custom_vmap
+    def bwd_1d(y_1d: jax.Array, gp_1d: jax.Array) -> jax.Array:
+        return bwd_2d(y_1d[None, :], gp_1d[None, :])[0]
+
+    @bwd_1d.def_vmap
+    def _bwd_vmap(axis_size, in_b, y_b, gp_b):
+        if not in_b[0]:
+            y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+        if not in_b[1]:
+            gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+        return bwd_2d(y_b, gp_b), True
+
+    @jax.custom_vjp
+    def op(y_1d: jax.Array) -> jax.Array:
+        return fwd_1d(y_1d)
+
+    op.defvjp(lambda y: (fwd_1d(y), y), lambda y, gp: (bwd_1d(y, gp),))
+
+    def call_any(y: jax.Array) -> jax.Array:
+        if y.ndim == 1:
+            return op(y)
+        orig_batch = y.shape[:-1]
+        B = math.prod(orig_batch)
+        return jax.vmap(op)(y.reshape(B, num_dist)).reshape(orig_batch + (n_orb,))
+
+    return call_any
+
+
+_mm_hi_export_safe.defvjp(_mm_hi_export_safe_fwd, _mm_hi_export_safe_bwd)

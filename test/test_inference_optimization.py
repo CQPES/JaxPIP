@@ -1274,9 +1274,11 @@ def test_gpu_1wave_hessian_numerical_parity(kernel, atom_counts, degree):
 @pytest.mark.skipif(not os.path.exists(_ETHANOL_NPZ), reason="ethanol_d4k4.npz basis not available")
 def test_lazy_star_chord_hessian_ethanol():
     """Bases with 1_024 <= M_irr < 20_000 compile Star-Chord lazily on first pure-LAX use."""
+    from jaxpip.descriptor._plan import _pallas_triton_supported
+
     desc = PolynomialDescriptor.from_file(_ETHANOL_NPZ)
     plan = desc._plan
-    expected_backend = "pallas" if plan.platform == "gpu" else "cpu_scan"
+    expected_backend = "pallas" if (plan.platform == "gpu" and _pallas_triton_supported()) else "cpu_scan"
     # Zero eager Init overhead: nothing is compiled until a Hessian / jacfwd / ONNX call asks.
     assert plan.chosen_irred_backend == expected_backend
     assert plan.star_chord_plan is None
@@ -1663,7 +1665,7 @@ def test_checkpoint_basis_fingerprint_match_mismatch_legacy(tmp_path):
 def test_lazy_properties_inside_jit_vmap_jacfwd_no_tracer_leak(monkeypatch):
     """First-touch lazy pure-LAX Star-Chord / chunked / basis_matrix caches inside
     jax.jit must never leak DynamicJaxprTracer across calls."""
-    from jaxpip.descriptor._plan import CompiledBasisPlan
+    from jaxpip.descriptor._plan import CompiledBasisPlan, _pallas_triton_supported
 
     # Build a fast, self-contained S6 x S4 basis with m_irr > 8192 (so CPU picks
     # cpu_scan with deferred lazy eval_irred_pure_fn) and M < 20_000 (so eager
@@ -1732,7 +1734,7 @@ def test_lazy_properties_inside_jit_vmap_jacfwd_no_tracer_leak(monkeypatch):
     # 1. Lazy Star-Chord pure-LAX path (m_tot >= _PURE_LAX_STAR_CHORD_MIN_MONOS,
     #    but M < _STAR_CHORD_MIN_MONOS so Star-Chord is compiled lazily inside jit).
     desc_sc = PolynomialDescriptor.from_flat(B, s, alpha=1.1, dtype=jnp.float64)
-    expected_backend = "pallas" if desc_sc._plan.platform == "gpu" else "cpu_scan"
+    expected_backend = "pallas" if (desc_sc._plan.platform == "gpu" and _pallas_triton_supported()) else "cpu_scan"
     assert desc_sc._plan.chosen_irred_backend == expected_backend
     assert desc_sc._plan._eval_irred_pure_fn_cache is None
     assert desc_sc._plan._irr_pure_build_args is not None

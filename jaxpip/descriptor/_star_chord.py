@@ -48,6 +48,24 @@ _MAX_EXT_VERTS = 8
 _MAX_RING_COMPS = 4
 _FP32_MAX_COND = 64.0
 _FP64_MAX_COND = 2000.0
+# Tiny permutation orbits cannot amortize contraction setup and a dense readout.
+_STAR_CHORD_MIN_AVG_ORBIT = 32
+_STAR_CHORD_MAX_READOUT_FACTOR = 8
+
+
+def _star_chord_compression_is_profitable(m_irr: int, n_irr: int) -> bool:
+    """Cheap pre-compile rejection based on average permutation compression."""
+    return n_irr > 0 and m_irr >= _STAR_CHORD_MIN_AVG_ORBIT * n_irr
+
+
+def _star_chord_readout_is_profitable(
+    n_feat: int, n_out: int, saved_monos: int, max_irr_deg: int
+) -> bool:
+    """Bound dense readout work against the saved flat monomial-factor work."""
+    if n_out <= 0 or saved_monos <= 0 or max_irr_deg <= 0:
+        return False
+    return n_feat * n_out <= _STAR_CHORD_MAX_READOUT_FACTOR * saved_monos * max_irr_deg
+
 
 
 def _pair_layout(n_atoms: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -1134,7 +1152,9 @@ def _build_consts(
     compiler: _SymbolicOrbitCompiler,
     block_of: np.ndarray,
     pair_idx: np.ndarray,
-) -> _Consts:
+    saved_monos: int = 0,
+    max_irr_deg: int = 0,
+) -> Optional[_Consts]:
     n_blocks = int(block_of.max()) + 1
     n_atoms = int(pair_idx.shape[0])
     c = _Consts()
@@ -1732,7 +1752,16 @@ def _build_consts(
     c.ring_layers = tuple(ring_layers)
     c.n_feat_all = cur_feat_len
 
-    # 5. Assemble final unified linear readout W of shape (cur_feat_len, n_out)
+    # 5. Assemble final unified linear readout W of shape (cur_feat_len, n_out).
+    # Reject a blow-up before allocating the dense FP64 matrix or transferring it to JAX.
+    if (
+        saved_monos > 0
+        and max_irr_deg > 0
+        and not _star_chord_readout_is_profitable(
+            cur_feat_len, c.n_out, saved_monos, max_irr_deg
+        )
+    ):
+        return None
     w = np.zeros((cur_feat_len, c.n_out), dtype=np.float64)
     for r, col, wt in classic_hub_notes:
         w[int(h_compact[r]), col] += wt
@@ -2109,6 +2138,10 @@ def compile_star_chord_irred(
     block_of, block_sizes = _infer_atom_blocks(flat_u8, orbit_len, tri)
 
     n_irr = int(irr_orb_lens.size)
+    m_irr = int(irr_orb_lens.sum())
+    if not _star_chord_compression_is_profitable(m_irr, n_irr):
+        return None
+    max_irr_deg = max(1, int(irr_exps_u8.sum(axis=1).max()))
     offsets = np.zeros(n_irr + 1, dtype=np.int64)
     np.cumsum(irr_orb_lens, out=offsets[1:])
 
@@ -2148,7 +2181,18 @@ def compile_star_chord_irred(
 
     max_err = 0.0
     while True:
-        consts = _build_consts(classic_cands, ext_cands, compiler, block_of, pair_idx)
+        candidate_saved = int(sum(irr_orb_lens[s] for s in set(classic_cands) | set(ext_cands)))
+        consts = _build_consts(
+            classic_cands,
+            ext_cands,
+            compiler,
+            block_of,
+            pair_idx,
+            saved_monos=candidate_saved,
+            max_irr_deg=max_irr_deg,
+        )
+        if consts is None:
+            return None
         slots = sorted(set(classic_cands) | set(ext_cands))
         bad = []
         iter_max_err = 0.0

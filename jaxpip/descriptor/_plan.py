@@ -12,7 +12,11 @@ from jax import custom_batching
 from jax import numpy as jnp
 import numpy as np
 
-from jaxpip.descriptor._star_chord import StarChordPlan, compile_star_chord_irred
+from jaxpip.descriptor._star_chord import (
+    StarChordPlan,
+    _star_chord_compression_is_profitable,
+    compile_star_chord_irred,
+)
 from jaxpip.types import BasisInfo, InvariantBasis
 
 try:
@@ -29,6 +33,44 @@ except Exception:
 # can detect/bypass jax2onnx._activate_plugin_worlds() monkeypatching in O(1).
 _ORIG_EQX_LINEAR_CALL = eqx.nn.Linear.__call__
 _ORIG_JNP_MATMUL = jnp.matmul
+
+# Pass 1 materializes several dense FP64 matrices of the same shape.  Bound
+# both the solve dimension and each temporary independently of the basis size.
+_MAX_RING_TARGETS: int = 8_192
+_MAX_RING_MATRIX_BYTES: int = 512 * 1024 * 1024
+_MAX_RING_SOLVE_FLOPS: int = 32_000_000_000
+
+
+def _pallas_triton_supported(platform: str | None = None) -> bool:
+    """Return whether the active device can run Pallas-Triton (sm_80 or newer).
+
+    ``CompiledBasisPlan`` uses ``jax.devices()[0]`` for ``self.platform``, so the
+    capability check deliberately uses device 0 of the requested platform too.
+    Missing or malformed capability metadata fails closed.
+    """
+    if not _HAS_PALLAS_TRITON:
+        return False
+    if platform is not None and platform != "gpu":
+        return False
+    try:
+        devices = jax.devices("gpu")
+        if not devices:
+            return False
+        capability = getattr(devices[0], "compute_capability", None)
+        if isinstance(capability, int) and not isinstance(capability, bool):
+            major, minor = capability, 0
+        elif isinstance(capability, (tuple, list)) and len(capability) >= 2:
+            major, minor = int(capability[0]), int(capability[1])
+        elif isinstance(capability, str):
+            parts = capability.split(".")
+            if len(parts) < 2:
+                return False
+            major, minor = int(parts[0]), int(parts[1])
+        else:
+            return False
+    except Exception:
+        return False
+    return (major, minor) >= (8, 0)
 
 
 def is_export_or_symbolic_tracing(arr: jax.Array) -> bool:
@@ -101,6 +143,31 @@ def _mm_hi_export_safe_bwd(res, dz: jax.Array):
 
 
 _mm_hi_export_safe.defvjp(_mm_hi_export_safe_fwd, _mm_hi_export_safe_bwd)
+
+
+def _ring_step_is_profitable(
+    n_sel: int,
+    n_irr: int,
+    n_sol: int,
+    saved_monos: int,
+    degree: int,
+    nnz_prod: int,
+    nnz_irr: int,
+) -> bool:
+    """Reject a ring step whose arithmetic exceeds the monomials it removes.
+
+    Mostly dense matrices must pass the exact dense-GEMM FLOPs check.  For
+    sparse matrices (at most half nonzero), nonzero arithmetic is the useful
+    cost model: the existing BLAS-backed ring path is substantially faster
+    than flat gather/product evaluation for those matrices, and a FLOPs-only
+    rejection would discard measured wins.
+    """
+    saved_work = saved_monos * degree
+    dense_work = (n_sel + n_irr) * n_sol
+    sparse_work = nnz_prod + nnz_irr
+    if sparse_work * 2 > dense_work:
+        return dense_work <= saved_work
+    return sparse_work <= saved_work
 
 
 def _select_pivots_sparse(
@@ -1440,6 +1507,13 @@ class CompiledBasisPlan:
                         continue
 
                     n_t = len(targets)
+                    # Singleton orbits cannot benefit from permutation
+                    # compression.  Check this before enumerating products:
+                    # low-symmetry bases can otherwise have enormous target
+                    # sets even when their total monomial count is modest.
+                    if total_deg_monos <= n_t or n_t > _MAX_RING_TARGETS:
+                        irred_by_deg[d] = targets
+                        continue
                     g_to_t = np.full(num_poly, -1, dtype=np.int32)
                     g_to_t[np.asarray(targets, dtype=np.int32)] = np.arange(
                         n_t, dtype=np.int32
@@ -1513,7 +1587,11 @@ class CompiledBasisPlan:
                         minlength=n_pairs,
                     )
                     good_pairs = np.where(bad_counts == 0)[0]
-                    if good_pairs.size == 0:
+                    if (
+                        good_pairs.size == 0
+                        or good_pairs.size * n_t * np.dtype(np.float64).itemsize
+                        > _MAX_RING_MATRIX_BYTES
+                    ):
                         irred_by_deg[d] = targets
                         continue
 
@@ -1544,7 +1622,12 @@ class CompiledBasisPlan:
 
                     sel_r, sol_c, irr_c = _select_pivots_sparse(M, t_lens)
                     saved_monos = int(t_lens[sol_c].sum()) if sol_c.size else 0
-                    if sol_c.size == 0 or saved_monos < min_saved_monos:
+                    if (
+                        sol_c.size == 0
+                        or saved_monos < min_saved_monos
+                        # Solving with n right-hand sides costs about 2*n**3/3.
+                        or 2 * int(sol_c.size) ** 3 > 3 * _MAX_RING_SOLVE_FLOPS
+                    ):
                         irred_by_deg[d] = targets
                         continue
 
@@ -1577,6 +1660,17 @@ class CompiledBasisPlan:
 
                     inv_M_sol_T[np.abs(inv_M_sol_T) < 1e-13] = 0.0
                     W_irr[np.abs(W_irr) < 1e-13] = 0.0
+                    if not _ring_step_is_profitable(
+                        sel_r.size,
+                        irr_c.size,
+                        sol_c.size,
+                        saved_monos,
+                        d,
+                        int(np.count_nonzero(inv_M_sol_T)),
+                        int(np.count_nonzero(W_irr)),
+                    ):
+                        irred_by_deg[d] = targets
+                        continue
                     irr_g = [targets[int(c)] for c in irr_c]
                     sol_g = [targets[int(c)] for c in sol_c]
                     irred_by_deg[d] = irr_g
@@ -1635,7 +1729,7 @@ class CompiledBasisPlan:
             ):
                 m_tot = int(orb_lens.sum())
                 n_orb = int(orb_lens.size)
-                if self.platform == "gpu" and _HAS_PALLAS_TRITON and m_tot > 4096:
+                if self.platform == "gpu" and _pallas_triton_supported(self.platform) and m_tot > 4096:
                     fn = PallasOrbitEvaluator(
                         exps_u8, orb_lens, max_d, num_dist, dtype
                     )
@@ -1653,7 +1747,16 @@ class CompiledBasisPlan:
                 compile_star_chord_irred(
                     flat_u8, orbit_len, irr_exps_u8, irr_orb_lens, dtype=dtype
                 )
-                if self.m_irr_total >= min_sc_monos
+                if (
+                    self.m_irr_total >= min_sc_monos
+                    # Contractions exploit permutation compression.  A
+                    # singleton-only or low-compression remainder cannot
+                    # amortize contraction setup or a dense readout matrix.
+                    and bool(np.any(irr_orb_lens > 1))
+                    and _star_chord_compression_is_profitable(
+                        self.m_irr_total, self.n_irr_orbits
+                    )
+                )
                 else None
             )
 
@@ -1665,7 +1768,7 @@ class CompiledBasisPlan:
                 self._eval_irred_pure_fn_cache = sc_plan.eval_fn
                 if (
                     self.platform == "gpu"
-                    and _HAS_PALLAS_TRITON
+                    and _pallas_triton_supported(self.platform)
                     and self.m_irr_total > 4096
                 ):
                     pallas_small = PallasOrbitEvaluator(
@@ -1857,7 +1960,12 @@ class CompiledBasisPlan:
 
                 # None until a remainder evaluator is built; an eager hybrid arrives with sc_fn set.
                 rem_pure = None
-                if sc_fn is None and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS):
+                if (
+                    sc_fn is None
+                    and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS)
+                    and bool(np.any(orb_lens > 1))
+                    and _star_chord_compression_is_profitable(m_tot, int(orb_lens.size))
+                ):
                     # Small CPU / non-Star-Chord bases skip the eager compile at __init__ but
                     # still gain pure 2D BLAS contractions for Hessian / jacfwd / ONNX.
                     lazy_sc = compile_star_chord_irred(

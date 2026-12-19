@@ -146,33 +146,52 @@ class CompiledBasisPlan:
         plan._init_from_flat(B, orbit_len, alpha, decay_kernel, dtype, min_saved_monos)
         return plan
 
-    def _init_gpu_1wave_buffers(self) -> None:
-        """Store compact row-major buffers used by single-wave GPU evaluation."""
+    def _build_gpu_1wave_arrays(self) -> None:
+        """Populate the compact row-major 1-wave buffers (and the tiny FP64 dtype cache)."""
         m = self.basis_info.num_flat_mono
-        if self.platform == "gpu" and 0 < m <= 400_000:
-            self._gpu_1wave_E_u8 = jnp.asarray(self.raw_flat_u8, dtype=jnp.uint8)
-            self._gpu_1wave_seg = jnp.asarray(
-                np.repeat(
-                    np.arange(self.raw_num_poly, dtype=jnp.int32),
-                    self.raw_orbit_len,
-                ),
-                dtype=jnp.int32,
-            )
-        else:
-            self._gpu_1wave_E_u8 = None
-            self._gpu_1wave_seg = None
-
+        self._gpu_1wave_E_u8 = jnp.asarray(self.raw_flat_u8, dtype=jnp.uint8)
+        self._gpu_1wave_seg = jnp.asarray(
+            np.repeat(
+                np.arange(self.raw_num_poly, dtype=np.int32),
+                self.raw_orbit_len,
+            ),
+            dtype=jnp.int32,
+        )
         # Tiny FP64 bases avoid the runtime uint8 -> FP64 conversion. FP32 keeps
         # uint8 so Tensor Core default precision cannot downgrade exponents.
         self._gpu_1wave_E_dtype = (
             jnp.asarray(self.raw_flat_u8, dtype=self.dtype)
-            if (
-                self._gpu_1wave_E_u8 is not None
-                and 0 < m <= 20_000
-                and jnp.dtype(self.dtype) == jnp.float64
-            )
+            if (0 < m <= 20_000 and jnp.dtype(self.dtype) == jnp.float64)
             else None
         )
+
+    def _init_gpu_1wave_buffers(self) -> None:
+        """Store compact row-major buffers used by single-wave GPU evaluation."""
+        m = self.basis_info.num_flat_mono
+        if self.platform == "gpu" and 0 < m <= 400_000:
+            self._build_gpu_1wave_arrays()
+        else:
+            self._gpu_1wave_E_u8 = None
+            self._gpu_1wave_seg = None
+            self._gpu_1wave_E_dtype = None
+
+    def _ensure_gpu_1wave_hessian_buffers(self, dt: Any) -> bool:
+        """Lazily build the 1-wave buffers for a Hessian call, or report ineligibility.
+
+        ``E`` / ``E+F`` never pay this VRAM: the buffers only materialize when the
+        analytical Hessian router asks for them on GPU with a bounded tangent size.
+        """
+        if self._gpu_1wave_E_u8 is not None:
+            return True
+        m = self.basis_info.num_flat_mono
+        if self.platform != "gpu" or not (400_000 < m <= 2_000_000):
+            return False
+        n_cols = min(3 * self.num_atoms, self.num_dist)
+        if n_cols * m * jnp.dtype(dt).itemsize > 512_000_000:
+            return False
+        with jax.ensure_compile_time_eval():
+            self._build_gpu_1wave_arrays()
+        return True
 
     def _deduplicate_orbits(self):
         """Deduplicate exact orbit multisets and return the reduced basis tables."""
@@ -439,6 +458,10 @@ class CompiledBasisPlan:
         self.S_inc = jnp.asarray(s_inc, dtype=dtype)
 
         self.platform = jax.devices()[0].platform
+        self._cpu_flat_desc_fn: Optional[Callable[[jax.Array], jax.Array]] = None
+        self._cpu_1wave_E_u8: Optional[jax.Array] = None
+        self._cpu_1wave_seg: Optional[jax.Array] = None
+        self._cpu_1wave_E_dtype: Optional[jax.Array] = None
 
         self._init_gpu_1wave_buffers()
 
@@ -551,6 +574,11 @@ class CompiledBasisPlan:
                 running_order.append(k)
 
         self.compiled_steps = compiled_steps
+        # Dense reconstruction cost of the ring (rows x cols of every Wp / Wi).
+        self._ring_dense_elems = sum(
+            int(step[4].size) + (int(step[5].size) if step[5] is not None else 0)
+            for step in compiled_steps
+        )
         self.is_pure_irred_identity = (
             len(compiled_steps) == 0
             and self.n_deg0 == 0
@@ -708,9 +736,13 @@ class CompiledBasisPlan:
 
     def _should_use_gpu_1wave(self, batch_size: int, dt: Any) -> bool:
         """Return True when single-wave 1-pass evaluation beats multi-kernel/Pallas launch on GPU."""
-        if self._gpu_1wave_E_u8 is None or self.chosen_irred_backend == "star_chord":
-            return False
         m = self.basis_info.num_flat_mono
+        if (
+            self._gpu_1wave_E_u8 is None
+            or m > 400_000
+            or self.chosen_irred_backend == "star_chord"
+        ):
+            return False
         low_compression = self.m_irr_total >= (m // 2)
         fragmented_orbits = self._has_fragmented_irred_orbits()
         if jnp.dtype(dt) == jnp.float32:
@@ -731,25 +763,109 @@ class CompiledBasisPlan:
         Routing only; ``Init`` / ``Desc`` / ``E`` / ``E+F`` keep using
         ``_should_use_gpu_1wave`` / ``_should_use_gpu_1wave_desc``.
         """
-        if self._gpu_1wave_E_u8 is None:
+        if not self._ensure_gpu_1wave_hessian_buffers(dt):
             return False
         m = self.basis_info.num_flat_mono
         n_cols = min(3 * self.num_atoms, self.num_dist)
         is_f32 = jnp.dtype(dt) == jnp.float32
         if self.chosen_irred_backend == "star_chord":
-            # A single small FP32 GEMM beats ~30 Star-Chord launches; FP64 and
-            # large bases keep the Star-Chord win.
-            return is_f32 and n_cols * m * self.num_dist <= 500_000_000
+            # A single small GEMM beats ~30 Star-Chord launches. FP64 uses a 10x
+            # tighter FLOP budget than FP32 so tiny bases (e.g. ethanol, ~33M)
+            # take 1-wave while medium/large FP64 bases (benzene ~146M,
+            # naphthalene, aspirin) keep the Star-Chord win.
+            max_flops = 500_000_000 if is_f32 else 50_000_000
+            return n_cols * m * self.num_dist <= max_flops
         if self.chosen_irred_backend == "xla":
             return self._should_use_gpu_1wave(1, dt)
         # Pallas / hybrid backends would otherwise run lax.scan under jax.hessian.
         return n_cols * m * (4 if is_f32 else 8) <= 512_000_000
 
-    def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:
-        """Return True when small-batch GPU descriptor evaluation beats Pallas launch latency."""
-        if self._gpu_1wave_E_u8 is None or self.chosen_irred_backend == "star_chord":
+    def _ensure_cpu_1wave_arrays(self) -> None:
+        """Lazily build compact row-major 1-wave buffers for CPU low-symmetry / Hessian paths."""
+        if self._cpu_1wave_E_u8 is not None:
+            return
+        with jax.ensure_compile_time_eval():
+            m = self.basis_info.num_flat_mono
+            self._cpu_1wave_E_u8 = jnp.asarray(self.raw_flat_u8, dtype=jnp.uint8)
+            self._cpu_1wave_seg = jnp.asarray(
+                np.repeat(
+                    np.arange(self.raw_num_poly, dtype=np.int32),
+                    self.raw_orbit_len,
+                ),
+                dtype=jnp.int32,
+            )
+            # Pre-cast compact FP64 bases (<= 8 MB) once to avoid per-call uint8 -> FP64 casts.
+            self._cpu_1wave_E_dtype = (
+                jnp.asarray(self.raw_flat_u8, dtype=self.dtype)
+                if (
+                    0 < m
+                    and m * self.num_dist <= 1_000_000
+                    and jnp.dtype(self.dtype) == jnp.float64
+                )
+                else None
+            )
+
+    def _get_1wave_E_and_seg(self, dt: Any) -> Tuple[jax.Array, jax.Array]:
+        """Return ``(E_dt, seg)`` for the active 1-wave path (GPU or lazy CPU)."""
+        if self._gpu_1wave_E_u8 is not None:
+            return self._get_gpu_1wave_E(dt), self._gpu_1wave_seg
+        self._ensure_cpu_1wave_arrays()
+        cached = self._cpu_1wave_E_dtype
+        if cached is not None and cached.dtype == jnp.dtype(dt):
+            return cached, self._cpu_1wave_seg
+        return self._cpu_1wave_E_u8.astype(dt), self._cpu_1wave_seg
+
+    def _is_cpu_low_sym_1wave(self) -> bool:
+        """Return True for large low-symmetry CPU bases with no ring/Star-Chord compression."""
+        m = self.basis_info.num_flat_mono
+        return (
+            self.platform == "cpu"
+            and self.chosen_irred_backend == "cpu_scan"
+            and not self.compiled_steps
+            and self.star_chord_plan is None
+            and 8_192 < m <= 200_000
+            and self.num_dist <= 32
+            and self.raw_num_poly > 0
+            and m <= 2 * self.raw_num_poly
+        )
+
+    def _should_use_cpu_1wave_hessian(self, dt: Any) -> bool:
+        """Return True when CPU B = 1 analytical Hessian would otherwise run pure-LAX lax.scan."""
+        if self.platform != "cpu" or self.chosen_irred_backend not in (
+            "cpu_scan",
+            "star_chord+cpu_scan",
+        ):
             return False
         m = self.basis_info.num_flat_mono
+        rem_m = self.m_irr_total - self.m_sc_saved
+        if not (_PURE_LAX_FLAT_MAX_MONOS < rem_m and m <= 2_000_000):
+            return False
+        n_cols = min(3 * self.num_atoms, self.num_dist)
+        if n_cols * m * jnp.dtype(dt).itemsize > 512_000_000:
+            return False
+        self._ensure_cpu_1wave_arrays()
+        return True
+
+    def _should_use_1wave_hessian(self, dt: Any) -> bool:
+        """Return True when B = 1 analytical Hessian routes to the 1-wave u-space path."""
+        return (
+            self._should_use_gpu_1wave_hessian(dt)
+            or self._should_use_cpu_1wave_hessian(dt)
+        )
+
+    def _should_use_gpu_1wave_desc(self, batch_size: int) -> bool:
+        """Return True when small-batch GPU descriptor evaluation beats Pallas launch latency."""
+        m = self.basis_info.num_flat_mono
+        if (
+            self._gpu_1wave_E_u8 is None
+            or m > 400_000
+            or self.chosen_irred_backend == "star_chord"
+        ):
+            return False
+        if self._ring_desc_is_more_expensive_than_flat():
+            # Dense ring reconstruction loses to the flat basis here, so bypass the
+            # compression guard below and evaluate the raw monomials in one wave.
+            return batch_size <= 512 and batch_size * m <= 90_000_000
         if self.m_irr_total < (m // 2):
             return False
         if self._has_fragmented_irred_orbits():
@@ -839,7 +955,39 @@ class CompiledBasisPlan:
         r = jnp.linalg.norm(diff, axis=-1)
         return self._r_to_u(r)
 
+    def _ring_desc_is_more_expensive_than_flat(self) -> bool:
+        """Return True when the dense ring reconstruction costs more than the flat basis."""
+        return (
+            len(self.compiled_steps) > 0
+            and self.basis_info.num_flat_mono <= 400_000
+            and self._ring_dense_elems
+            > self.basis_info.num_flat_mono * max(4, self.num_dist)
+        )
+
+    def _get_cpu_flat_desc_fn(self) -> Callable[[jax.Array], jax.Array]:
+        """Lazily build a flat CPU descriptor evaluator for a cheap bare ``desc(xyz)``."""
+        if self._cpu_flat_desc_fn is None:
+            with jax.ensure_compile_time_eval():
+                self._cpu_flat_desc_fn = build_cpu_chunked_scan_irred(
+                    np.asarray(self.raw_flat_u8, dtype=np.uint8),
+                    np.asarray(self.raw_orbit_len, dtype=np.int32),
+                    max(1, int(self.basis_info.max_degree)),
+                    self.dtype,
+                )
+        return self._cpu_flat_desc_fn
+
     def __call__(self, xyz: jax.Array) -> jax.Array:
+        if (
+            self.platform == "cpu"
+            and not is_export_or_symbolic_tracing(xyz)
+            and not has_ad_tracer(xyz)
+        ):
+            if xyz.ndim <= 3 and self._is_cpu_low_sym_1wave():
+                self._ensure_cpu_1wave_arrays()
+                return self._eval_p_from_u_1wave(self._coords_to_u(xyz))
+            if self._ring_desc_is_more_expensive_than_flat():
+                # Bare descriptor evaluation only: the NN readout keeps its folded ring.
+                return self._get_cpu_flat_desc_fn()(self.coords_to_y(xyz))
         if (
             not self._should_use_gpu_1wave_desc(1)
             or is_export_or_symbolic_tracing(xyz)
@@ -990,31 +1138,77 @@ class CompiledBasisPlan:
     # GPU Single-Wave 1-Pass + Adaptive Batching for Linear & PIP-NN
     # ------------------------------------------------------------------
     def _eval_p_from_u_1wave(self, u: jax.Array) -> jax.Array:
-        E = self._get_gpu_1wave_E(u.dtype)
+        E, seg = self._get_1wave_E_and_seg(u.dtype)
         if u.ndim == 1:
             flat_m = jnp.exp(_mm_hi(E, u))
+            if self.basis_info.num_flat_mono == self.raw_num_poly:
+                return flat_m
             return jax.ops.segment_sum(
                 flat_m,
-                self._gpu_1wave_seg,
+                seg,
                 num_segments=self.raw_num_poly,
                 indices_are_sorted=True,
             )
-        # Batched u: (B, D) -> E @ u.T: (M, B) keeps B contiguous for aligned cuBLAS & axis-0 segment_sum
+        # Batched u: (B, D) -> E @ u.T: (M, B) keeps B contiguous for aligned BLAS & axis-0 segment_sum
         flat_m_T = jnp.exp(_mm_hi(E, u.T))
+        if self.basis_info.num_flat_mono == self.raw_num_poly:
+            return flat_m_T.T
         return jax.ops.segment_sum(
             flat_m_T,
-            self._gpu_1wave_seg,
+            seg,
             num_segments=self.raw_num_poly,
             indices_are_sorted=True,
         ).T
 
     def linear_energy(self, xyz: jax.Array, coeffs: jax.Array) -> jax.Array:
+        if (
+            xyz.ndim <= 3
+            and not is_export_or_symbolic_tracing(xyz)
+            and not has_ad_tracer(xyz, coeffs)
+            and self._gpu_1wave_E_u8 is None
+            and self._is_cpu_low_sym_1wave()
+        ):
+            E, seg = self._get_1wave_E_and_seg(xyz.dtype)
+            c_flat = (
+                coeffs.astype(xyz.dtype)
+                if self.basis_info.num_flat_mono == self.raw_num_poly
+                else coeffs.astype(xyz.dtype)[seg]
+            )
+            u = self._coords_to_u(xyz)
+            if u.ndim == 1:
+                return jnp.dot(
+                    jnp.exp(_mm_hi(E, u)),
+                    c_flat,
+                    precision=jax.lax.Precision.HIGHEST,
+                )
+            return _mm_hi(jnp.exp(_mm_hi(E, u.T)).T, c_flat)
         prep = self.prepare_readout_weights(coeffs)
         return self.readout_from_y_prepared(self.coords_to_y(xyz), prep)
 
     def linear_energy_and_forces(
         self, xyz: jax.Array, coeffs: jax.Array
     ) -> Tuple[jax.Array, jax.Array]:
+        if (
+            xyz.ndim <= 3
+            and not is_export_or_symbolic_tracing(xyz)
+            and not has_ad_tracer(xyz, coeffs)
+            and self._gpu_1wave_E_u8 is None
+            and self._is_cpu_low_sym_1wave()
+        ):
+            E, seg = self._get_1wave_E_and_seg(xyz.dtype)
+            c_flat = (
+                coeffs.astype(xyz.dtype)
+                if self.basis_info.num_flat_mono == self.raw_num_poly
+                else coeffs.astype(xyz.dtype)[seg]
+            )
+            return self._energy_and_forces_from_u(
+                xyz,
+                lambda uv: jnp.dot(
+                    jnp.exp(_mm_hi(E, uv)),
+                    c_flat,
+                    precision=jax.lax.Precision.HIGHEST,
+                ),
+            )
         if (
             is_export_or_symbolic_tracing(xyz)
             or self._gpu_1wave_E_u8 is None
@@ -1201,6 +1395,7 @@ class CompiledBasisPlan:
         self, xyz: jax.Array, energy_from_u_fn: Callable[[jax.Array], jax.Array]
     ) -> Tuple[jax.Array, jax.Array, jax.Array]:
         """Single-wave 1-pass GPU (energy, forces, hessian) in R^D."""
+        self._ensure_gpu_1wave_hessian_buffers(xyz.dtype)
         if self.num_dist == 0 or self.num_dist > 3 * self.num_atoms:
             e_fn = lambda x: energy_from_u_fn(
                 self._r_to_u(jnp.linalg.norm(x[self.idx_i] - x[self.idx_j], axis=-1))

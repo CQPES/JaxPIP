@@ -350,18 +350,39 @@ def build_cpu_chunked_scan_irred(
         if m_total > 0
         else jnp.zeros(0, dtype=jnp.int32)
     )
+    # Compact low-symmetry bases (average orbit length <= 2) evaluate faster as a
+    # single BLAS log-exp than as a multi-step gather + segment_sum.
+    use_logexp = (
+        not use_sparse_bwd
+        and 0 < m_total <= 200_000
+        and num_dist <= 32
+        and n_orb > 0
+        and m_total <= 2 * n_orb
+    )
+    save_b1_monos = (
+        not use_logexp
+        and not use_sparse_bwd
+        and 16_384 < m_total <= 4_194_304
+    )
+    B_T_j = jnp.asarray(exps_u8.T, dtype=dtype) if use_logexp else None
 
-    def fwd_2d(y_2d: jax.Array) -> jax.Array:
+    def _eval_b1_monos(y_1d: jax.Array) -> Tuple[jax.Array, jax.Array]:
+        dt = y_1d.dtype
+        yp1 = jnp.concatenate([jnp.ones((1,), dtype=dt), y_1d], axis=0)
+        m1 = yp1[flat_fac_rows[0]]
+        for f_r in flat_fac_rows[1:]:
+            m1 = m1 * yp1[f_r]
+        p1 = jax.ops.segment_sum(
+            m1, flat_seg_j, num_segments=n_orb, indices_are_sorted=True
+        )
+        return p1, m1
+
+    def _fwd_scan(y_2d: jax.Array) -> jax.Array:
         B = y_2d.shape[0]
         dt = y_2d.dtype
-        if B == 1 and m_total <= 2_097_152:
-            yp1 = jnp.concatenate([jnp.ones((1,), dtype=dt), y_2d[0]], axis=0)
-            m1 = yp1[flat_fac_rows[0]]
-            for f_r in flat_fac_rows[1:]:
-                m1 = m1 * yp1[f_r]
-            return jax.ops.segment_sum(
-                m1, flat_seg_j, num_segments=n_orb, indices_are_sorted=True
-            )[None, :]
+        if B == 1 and m_total <= 4_194_304:
+            p1, _ = _eval_b1_monos(y_2d[0])
+            return p1[None, :]
 
         y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
 
@@ -378,31 +399,130 @@ def build_cpu_chunked_scan_irred(
         out_T, _ = jax.lax.scan(body, acc0, (fac_chunks, seg_chunks, val_chunks))
         return out_T.T
 
-    def bwd_2d(y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+    def _fwd_logexp_singleton(y_2d: jax.Array) -> jax.Array:
+        dt = y_2d.dtype
+        bt = B_T_j.astype(dt) if B_T_j.dtype != dt else B_T_j
+
+        def _pos(y_in: jax.Array) -> jax.Array:
+            safe_y = jnp.where(y_in > 0.0, y_in, jnp.ones_like(y_in))
+            return jnp.exp(_mm_hi(jnp.log(safe_y), bt))
+
+        return jax.lax.cond(jnp.all(y_2d > 0.0), _pos, _fwd_scan, y_2d)
+
+    def _fwd_logexp_with_monos(y_2d: jax.Array) -> Tuple[jax.Array, jax.Array]:
+        dt = y_2d.dtype
+        bt = B_T_j.astype(dt) if B_T_j.dtype != dt else B_T_j
+
+        def _pos(y_in: jax.Array) -> Tuple[jax.Array, jax.Array]:
+            safe_y = jnp.where(y_in > 0.0, y_in, jnp.ones_like(y_in))
+            monos = jnp.exp(_mm_hi(jnp.log(safe_y), bt))
+            p = jax.vmap(
+                lambda row: jax.ops.segment_sum(
+                    row, flat_seg_j, num_segments=n_orb, indices_are_sorted=True
+                )
+            )(monos)
+            return p, monos
+
+        def _nonpos(y_in: jax.Array) -> Tuple[jax.Array, jax.Array]:
+            return _fwd_scan(y_in), jnp.zeros((y_in.shape[0], m_total), dtype=dt)
+
+        return jax.lax.cond(jnp.all(y_2d > 0.0), _pos, _nonpos, y_2d)
+
+    def _bwd_flat_sparse(y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+        dt = y_2d.dtype
+        yp1 = jnp.concatenate([jnp.ones((1,), dtype=dt), y_2d[0]], axis=0)
+        gp1 = gp_2d[0, flat_seg_j]
+        vs = [yp1[f_r] for f_r in flat_fac_rows]
+        prefs = [None] * max_deg
+        prefs[0] = gp1
+        for c in range(1, max_deg):
+            prefs[c] = prefs[c - 1] * vs[c - 1]
+        suff = jnp.ones_like(gp1)
+        gy_pad = jnp.zeros(num_dist + 1, dtype=dt)
+        for c in range(max_deg - 1, -1, -1):
+            contrib = prefs[c] * suff
+            gy_pad = gy_pad + jax.ops.segment_sum(
+                contrib, flat_fac_rows[c], num_segments=num_dist + 1
+            )
+            suff = suff * vs[c]
+        return gy_pad[1:][None, :]
+
+    def _bwd_chunked_gemm(y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
         B = y_2d.shape[0]
         dt = y_2d.dtype
-        if B == 1 and m_total <= 2_097_152:
-            yp1 = jnp.concatenate([jnp.ones((1,), dtype=dt), y_2d[0]], axis=0)
-            gp1 = gp_2d[0, flat_seg_j]
-            vs = [yp1[f_r] for f_r in flat_fac_rows]
-            prefs = [None] * max_deg
-            prefs[0] = gp1
-            for c in range(1, max_deg):
-                prefs[c] = prefs[c - 1] * vs[c - 1]
-            suff = jnp.ones_like(gp1)
-            gy_pad = jnp.zeros(num_dist + 1, dtype=dt)
-            for c in range(max_deg - 1, -1, -1):
-                contrib = prefs[c] * suff
-                gy_pad = gy_pad + jax.ops.segment_sum(
-                    contrib, flat_fac_rows[c], num_segments=num_dist + 1
-                )
-                suff = suff * vs[c]
-            return gy_pad[1:][None, :]
-
         y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
         gp_pad_T = jnp.concatenate([gp_2d.T, jnp.zeros((1, B), dtype=dt)], axis=0)
 
+        def body(gy_T_acc, item):
+            f_blk, seg_blk, v_blk, e_blk = item
+            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+            m_T = y_pad_T[f_blk[:, 0]] * v_cast[:, None]
+            for c in range(1, max_deg):
+                m_T = m_T * y_pad_T[f_blk[:, c]]
+            gm_T = gp_pad_T[seg_blk] * m_T
+            return gy_T_acc + _mm_hi(e_blk.astype(dt).T, gm_T), None
+
+        gy0_T = jnp.zeros((num_dist, B), dtype=dt)
+        gy_y_T, _ = jax.lax.scan(
+            body, gy0_T, (fac_chunks, seg_chunks, val_chunks, exp_chunks)
+        )
+        safe_y = jnp.where(y_2d != 0.0, y_2d, jnp.ones_like(y_2d))
+        return jnp.where(y_2d != 0.0, gy_y_T.T / safe_y, jnp.zeros_like(y_2d))
+
+    def _bwd_b1_saved_monos(
+        y_1d: jax.Array, m_1d: jax.Array, gp_1d: jax.Array
+    ) -> jax.Array:
+        dt = y_1d.dtype
+
+        def _nonzero(args):
+            y_in, m_in, gp_in = args
+            gm = gp_in[flat_seg_j] * m_in
+            if m_total * num_dist <= 6_000_000:
+                gy_y = _mm_hi(
+                    gm, exp_chunks.reshape(-1, num_dist)[:m_total].astype(dt)
+                )
+            else:
+                if pad_m > m_total:
+                    gm = jnp.concatenate(
+                        [gm, jnp.zeros((pad_m - m_total,), dtype=dt)], axis=0
+                    )
+                gm_chunks = gm.reshape(n_chunks, chunk_m)
+
+                def body(gy_y_acc, item):
+                    gm_blk, e_blk = item
+                    return gy_y_acc + _mm_hi(gm_blk, e_blk.astype(dt)), None
+
+                gy_y, _ = jax.lax.scan(
+                    body, jnp.zeros((num_dist,), dtype=dt), (gm_chunks, exp_chunks)
+                )
+            safe_y = jnp.where(y_in != 0.0, y_in, jnp.ones_like(y_in))
+            return gy_y / safe_y
+
+        return jax.lax.cond(
+            jnp.all(y_1d != 0.0),
+            _nonzero,
+            lambda args: _bwd_flat_sparse(args[0][None, :], args[2][None, :])[0],
+            (y_1d, m_1d, gp_1d),
+        )
+
+    def _bwd_scan(y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+        B = y_2d.shape[0]
+        dt = y_2d.dtype
+        if B == 1 and m_total <= 4_194_304:
+            if not use_sparse_bwd and m_total > 16_384:
+                # L1-resident chunked GEMV avoids allocating 2*max_deg full-length arrays.
+                return jax.lax.cond(
+                    jnp.all(y_2d != 0.0),
+                    lambda args: _bwd_chunked_gemm(args[0], args[1]),
+                    lambda args: _bwd_flat_sparse(args[0], args[1]),
+                    (y_2d, gp_2d),
+                )
+            return _bwd_flat_sparse(y_2d, gp_2d)
+
         if use_sparse_bwd:
+            y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
+            gp_pad_T = jnp.concatenate([gp_2d.T, jnp.zeros((1, B), dtype=dt)], axis=0)
+
             def body_sparse(gy_pad_acc, item):
                 f_blk, seg_blk, v_blk = item
                 v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
@@ -427,49 +547,162 @@ def build_cpu_chunked_scan_irred(
             )
             return gy_pad[1:].T
 
-        def body(gy_T_acc, item):
-            f_blk, seg_blk, v_blk, e_blk = item
-            v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
-            m_T = y_pad_T[f_blk[:, 0]] * v_cast[:, None]
-            for c in range(1, max_deg):
-                m_T = m_T * y_pad_T[f_blk[:, c]]
-            gm_T = gp_pad_T[seg_blk] * m_T
-            return gy_T_acc + _mm_hi(e_blk.astype(dt).T, gm_T), None
+        return _bwd_chunked_gemm(y_2d, gp_2d)
 
-        gy0_T = jnp.zeros((num_dist, B), dtype=dt)
-        gy_y_T, _ = jax.lax.scan(
-            body, gy0_T, (fac_chunks, seg_chunks, val_chunks, exp_chunks)
+    def _bwd_logexp_with_monos(
+        y_2d: jax.Array, monos: jax.Array, gp_2d: jax.Array
+    ) -> jax.Array:
+        dt = y_2d.dtype
+        bt = B_T_j.astype(dt) if B_T_j.dtype != dt else B_T_j
+
+        def _pos(args):
+            y_in, m_in, gp_in = args
+            safe_y = jnp.where(y_in > 0.0, y_in, jnp.ones_like(y_in))
+            gp_m = gp_in if n_orb == m_total else gp_in[:, flat_seg_j]
+            gm = gp_m * m_in
+            return _mm_hi(gm, bt.T) / safe_y
+
+        return jax.lax.cond(
+            jnp.all(y_2d > 0.0),
+            _pos,
+            lambda args: _bwd_scan(args[0], args[2]),
+            (y_2d, monos, gp_2d),
         )
-        safe_y = jnp.where(y_2d != 0.0, y_2d, jnp.ones_like(y_2d))
-        return jnp.where(y_2d != 0.0, gy_y_T.T / safe_y, jnp.zeros_like(y_2d))
 
-    @custom_batching.custom_vmap
-    def fwd_1d(y_1d: jax.Array) -> jax.Array:
-        return fwd_2d(y_1d[None, :])[0]
+    if use_logexp:
+        @custom_batching.custom_vmap
+        def bwd_res_1d(
+            y_1d: jax.Array, m_1d: jax.Array, gp_1d: jax.Array
+        ) -> jax.Array:
+            return _bwd_logexp_with_monos(
+                y_1d[None, :], m_1d[None, :], gp_1d[None, :]
+            )[0]
 
-    @fwd_1d.def_vmap
-    def _fwd_vmap(axis_size, in_b, y_b):
-        if not in_b[0]:
-            return fwd_1d(y_b), False
-        return fwd_2d(y_b), True
+        @bwd_res_1d.def_vmap
+        def _bwd_res_vmap(axis_size, in_b, y_b, m_b, gp_b):
+            if not in_b[0]:
+                y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+            if not in_b[1]:
+                m_b = jnp.broadcast_to(m_b, (axis_size,) + m_b.shape)
+            if not in_b[2]:
+                gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+            return _bwd_logexp_with_monos(y_b, m_b, gp_b), True
 
-    @custom_batching.custom_vmap
-    def bwd_1d(y_1d: jax.Array, gp_1d: jax.Array) -> jax.Array:
-        return bwd_2d(y_1d[None, :], gp_1d[None, :])[0]
+        if n_orb == m_total:
+            @custom_batching.custom_vmap
+            def fwd_sing_1d(y_1d: jax.Array) -> jax.Array:
+                return _fwd_logexp_singleton(y_1d[None, :])[0]
 
-    @bwd_1d.def_vmap
-    def _bwd_vmap(axis_size, in_b, y_b, gp_b):
-        if not in_b[0]:
-            y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
-        if not in_b[1]:
-            gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
-        return bwd_2d(y_b, gp_b), True
+            @fwd_sing_1d.def_vmap
+            def _fwd_sing_vmap(axis_size, in_b, y_b):
+                if not in_b[0]:
+                    return fwd_sing_1d(y_b), False
+                return _fwd_logexp_singleton(y_b), True
 
-    @jax.custom_vjp
-    def op(y_1d: jax.Array) -> jax.Array:
-        return fwd_1d(y_1d)
+            @jax.custom_vjp
+            def op(y_1d: jax.Array) -> jax.Array:
+                return fwd_sing_1d(y_1d)
 
-    op.defvjp(lambda y: (fwd_1d(y), y), lambda y, gp: (bwd_1d(y, gp),))
+            def _op_fwd(y_1d: jax.Array):
+                p = fwd_sing_1d(y_1d)
+                return p, (y_1d, p)
+        else:
+            @custom_batching.custom_vmap
+            def fwd_res_1d(y_1d: jax.Array) -> Tuple[jax.Array, jax.Array]:
+                p2, m2 = _fwd_logexp_with_monos(y_1d[None, :])
+                return p2[0], m2[0]
+
+            @fwd_res_1d.def_vmap
+            def _fwd_res_vmap(axis_size, in_b, y_b):
+                if not in_b[0]:
+                    return fwd_res_1d(y_b), (False, False)
+                return _fwd_logexp_with_monos(y_b), (True, True)
+
+            @jax.custom_vjp
+            def op(y_1d: jax.Array) -> jax.Array:
+                p, _ = fwd_res_1d(y_1d)
+                return p
+
+            def _op_fwd(y_1d: jax.Array):
+                p, m = fwd_res_1d(y_1d)
+                return p, (y_1d, m)
+
+        def _op_bwd(res, gp_1d: jax.Array):
+            y_1d, m = res
+            return (bwd_res_1d(y_1d, m, gp_1d),)
+
+        op.defvjp(_op_fwd, _op_bwd)
+    elif save_b1_monos:
+        @custom_batching.custom_vmap
+        def fwd_res_1d(y_1d: jax.Array) -> Tuple[jax.Array, jax.Array]:
+            return _eval_b1_monos(y_1d)
+
+        @fwd_res_1d.def_vmap
+        def _fwd_res_vmap(axis_size, in_b, y_b):
+            if not in_b[0]:
+                return fwd_res_1d(y_b), (False, False)
+            # Keep batched forward memory O(1) by leaving the b=1 monomial cache unbatched.
+            return (
+                _fwd_scan(y_b),
+                jnp.zeros((m_total,), dtype=y_b.dtype),
+            ), (True, False)
+
+        @custom_batching.custom_vmap
+        def bwd_res_1d(
+            y_1d: jax.Array, m_1d: jax.Array, gp_1d: jax.Array
+        ) -> jax.Array:
+            return _bwd_b1_saved_monos(y_1d, m_1d, gp_1d)
+
+        @bwd_res_1d.def_vmap
+        def _bwd_res_vmap(axis_size, in_b, y_b, m_b, gp_b):
+            if not in_b[0]:
+                y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+            if not in_b[2]:
+                gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+            return _bwd_scan(y_b, gp_b), True
+
+        @jax.custom_vjp
+        def op(y_1d: jax.Array) -> jax.Array:
+            p, _ = fwd_res_1d(y_1d)
+            return p
+
+        def _op_fwd(y_1d: jax.Array):
+            p, m = fwd_res_1d(y_1d)
+            return p, (y_1d, m)
+
+        def _op_bwd(res, gp_1d: jax.Array):
+            y_1d, m = res
+            return (bwd_res_1d(y_1d, m, gp_1d),)
+
+        op.defvjp(_op_fwd, _op_bwd)
+    else:
+        @custom_batching.custom_vmap
+        def fwd_1d(y_1d: jax.Array) -> jax.Array:
+            return _fwd_scan(y_1d[None, :])[0]
+
+        @fwd_1d.def_vmap
+        def _fwd_vmap(axis_size, in_b, y_b):
+            if not in_b[0]:
+                return fwd_1d(y_b), False
+            return _fwd_scan(y_b), True
+
+        @custom_batching.custom_vmap
+        def bwd_1d(y_1d: jax.Array, gp_1d: jax.Array) -> jax.Array:
+            return _bwd_scan(y_1d[None, :], gp_1d[None, :])[0]
+
+        @bwd_1d.def_vmap
+        def _bwd_vmap(axis_size, in_b, y_b, gp_b):
+            if not in_b[0]:
+                y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+            if not in_b[1]:
+                gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+            return _bwd_scan(y_b, gp_b), True
+
+        @jax.custom_vjp
+        def op(y_1d: jax.Array) -> jax.Array:
+            return fwd_1d(y_1d)
+
+        op.defvjp(lambda y: (fwd_1d(y), y), lambda y, gp: (bwd_1d(y, gp),))
 
     def call_any(y: jax.Array) -> jax.Array:
         if y.ndim == 1:

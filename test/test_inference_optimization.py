@@ -1994,3 +1994,288 @@ def test_cavity_and_incremental_ring_strict_fp64_onnx(monkeypatch):
                 np.testing.assert_allclose(o, r, rtol=1e-12, atol=1e-12)
 
 
+
+def test_gpu_1wave_hessian_lazy_buffers_and_small_fp64_star_chord():
+    """Fix 1: lazy 1-wave Hessian buffers for 400k<m<=2M do not alter E/E+F routing,
+    and small FP64 Star-Chord bases (ethanol-like) take 1-wave while benzene stays Star-Chord."""
+    # Small FP64 Star-Chord (ethanol_conn_d5: m=33_907, N=9, D=36 -> 33M <= 50M).
+    eth = _mock_gpu_plan("star_chord", 33_907, 9, 36)
+    assert eth._should_use_gpu_1wave_hessian(jnp.float64) is True
+    # Medium FP64 Star-Chord (benzene_hub_d5: m=61_601, N=12, D=66 -> 146M > 50M).
+    ben = _mock_gpu_plan("star_chord", 61_601, 12, 66)
+    assert ben._should_use_gpu_1wave_hessian(jnp.float64) is False
+
+    # Hybrid/Pallas basis with 400k < m <= 2M (PIP_A5B2C_d6: m=1.34M, N=8, D=28):
+    # Starts with _gpu_1wave_E_u8=None; lazy Hessian materializes it without
+    # flipping _should_use_gpu_1wave or _should_use_gpu_1wave_desc.
+    plan = PolynomialDescriptor.from_flat(*_flat_form(generate((3, 2), 4)))._plan
+    plan.platform = "gpu"
+    plan._gpu_1wave_E_u8 = None
+    plan._gpu_1wave_seg = None
+    plan._gpu_1wave_E_dtype = None
+    plan.chosen_irred_backend = "pallas"
+    plan.num_atoms = 8
+    plan.num_dist = 28
+    plan.basis_info = BasisInfo(
+        num_atoms=8, num_flat_mono=1_344_904, num_poly=12_925, max_degree=6
+    )
+    plan.m_irr_total = 1_300_000
+    plan.n_irr_orbits = 12_900
+    assert plan._should_use_gpu_1wave(1, jnp.float64) is False
+    assert plan._should_use_gpu_1wave_desc(1) is False
+    assert plan._should_use_gpu_1wave_hessian(jnp.float64) is True
+    assert plan._gpu_1wave_E_u8 is not None
+    # E / E+F / desc routing remains False for m > 400k even after Hessian materialization.
+    assert plan._should_use_gpu_1wave(1, jnp.float64) is False
+    assert plan._should_use_gpu_1wave_desc(1) is False
+
+
+def test_cpu_scan_logexp_and_large_b1_gemv_backward_with_zero_y():
+    """Fix 2: compact low-symmetry log-exp path and B=1 chunked GEMV backward match
+    direct polynomial evaluation to FP64 precision, including exact y == 0 derivatives."""
+    from jaxpip.descriptor._backends import build_cpu_chunked_scan_irred
+
+    rng = np.random.default_rng(2026)
+
+    # Case A: zero-symmetry singleton orbits (avg_orbit_len == 1.0 -> use_logexp=True).
+    B_sing, s_sing = _flat_form(generate((1, 1, 1, 1, 1), 3))
+    n_orb_s = int(s_sing.max()) + 1
+    orb_lens_s = np.bincount(s_sing, minlength=n_orb_s).astype(np.int32)
+    fn_sing = build_cpu_chunked_scan_irred(
+        B_sing, orb_lens_s, int(B_sing.sum(axis=1).max()), jnp.float64
+    )
+
+    def ref_fn(y, exps, seg, n_orb):
+        vals = jnp.prod(y[..., None, :] ** exps[None, :, :], axis=-1)
+        if y.ndim == 1:
+            return jax.ops.segment_sum(vals[0], seg, num_segments=n_orb, indices_are_sorted=True)
+        return jax.vmap(
+            lambda row: jax.ops.segment_sum(row, seg, num_segments=n_orb, indices_are_sorted=True)
+        )(vals)
+
+    y_pos = jnp.asarray(rng.uniform(0.2, 0.9, (4, B_sing.shape[1])), dtype=jnp.float64)
+    y_zero = y_pos[0].at[2].set(0.0)
+    w_s = jnp.asarray(rng.normal(0.0, 0.3, n_orb_s), dtype=jnp.float64)
+
+    for y_in in (y_pos[0], y_pos, y_zero):
+        got = fn_sing(y_in)
+        exp_val = ref_fn(y_in, B_sing, s_sing, n_orb_s)
+        np.testing.assert_allclose(got, exp_val, rtol=1e-13, atol=1e-13)
+        if y_in.ndim == 1:
+            g_got = jax.grad(lambda yy: jnp.dot(fn_sing(yy), w_s))(y_in)
+            g_ref = jax.grad(lambda yy: jnp.dot(ref_fn(yy, B_sing, s_sing, n_orb_s), w_s))(y_in)
+            assert np.all(np.isfinite(g_got))
+            np.testing.assert_allclose(g_got, g_ref, rtol=1e-12, atol=1e-12)
+
+    # Case B: m_total > 16_384 with non-singleton orbits -> B=1 chunked GEMV backward + y==0 fallback.
+    m_big, d_big, n_orb_b = 18_000, 10, 900
+    exps_b = np.zeros((m_big, d_big), dtype=np.uint8)
+    for r_idx in range(m_big):
+        cols = rng.integers(0, d_big, size=3)
+        for c in cols:
+            exps_b[r_idx, c] += 1
+    orb_lens_b = np.full(n_orb_b, m_big // n_orb_b, dtype=np.int32)
+    seg_b = np.repeat(np.arange(n_orb_b, dtype=np.int32), orb_lens_b)
+    fn_big = build_cpu_chunked_scan_irred(exps_b, orb_lens_b, 3, jnp.float64)
+    w_b = jnp.asarray(rng.normal(0.0, 0.1, n_orb_b), dtype=jnp.float64)
+    y_b_pos = jnp.asarray(rng.uniform(0.3, 0.8, d_big), dtype=jnp.float64)
+    y_b_zero = y_b_pos.at[4].set(0.0)
+
+    for y_in in (y_b_pos, y_b_zero):
+        g_got = jax.grad(lambda yy: jnp.dot(fn_big(yy), w_b))(y_in)
+        g_ref = jax.grad(lambda yy: jnp.dot(ref_fn(yy, exps_b, seg_b, n_orb_b), w_b))(y_in)
+        assert np.all(np.isfinite(g_got))
+        np.testing.assert_allclose(g_got, g_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_bare_descriptor_dense_ring_bypass_cpu_and_gpu():
+    """Fix 3: bare desc(xyz) bypasses dense ring reconstruction when ring FLOPs exceed flat,
+    preserving exact FP64 parity with eval_y while keeping NN readout folding intact."""
+    B, s = _flat_form(generate((3, 2), 4))
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.3, dtype=jnp.float64)
+    plan = desc._plan
+    assert len(plan.compiled_steps) > 0
+
+    rng = np.random.default_rng(303)
+    xyz = jnp.asarray(rng.uniform(0.8, 2.2, (5, 3)), dtype=jnp.float64)
+    xyz_b = jnp.asarray(rng.uniform(0.8, 2.2, (4, 5, 3)), dtype=jnp.float64)
+    ref_1 = plan.eval_y(plan.coords_to_y(xyz))
+    ref_b = plan.eval_y(plan.coords_to_y(xyz_b))
+
+    orig_elems = plan._ring_dense_elems
+    orig_platform = plan.platform
+    plan._ring_dense_elems = plan.basis_info.num_flat_mono * max(4, plan.num_dist) + 1
+    try:
+        assert plan._ring_desc_is_more_expensive_than_flat() is True
+        # Exercise the active platform bypass (GPU 1-wave on GPU, flat scan on CPU).
+        got_1 = desc(xyz)
+        got_b = jax.vmap(desc)(xyz_b)
+        np.testing.assert_allclose(got_1, ref_1, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(got_b, ref_b, rtol=1e-13, atol=1e-13)
+
+        # Also explicitly exercise the CPU flat-scan bypass even when running on GPU.
+        plan.platform = "cpu"
+        got_cpu_1 = desc(xyz)
+        got_cpu_b = jax.vmap(desc)(xyz_b)
+        assert plan._cpu_flat_desc_fn is not None
+        np.testing.assert_allclose(got_cpu_1, ref_1, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(got_cpu_b, ref_b, rtol=1e-13, atol=1e-13)
+
+        gpu_p = _mock_gpu_plan("pallas", 65_780, 7, 21, m_irr=10_000, steps=3)
+        gpu_p._ring_dense_elems = 65_780 * 21 + 10
+        assert gpu_p._should_use_gpu_1wave_desc(1) is True
+        assert gpu_p._should_use_gpu_1wave_desc(512) is True
+    finally:
+        plan.platform = orig_platform
+        plan._ring_dense_elems = orig_elems
+
+
+def test_nn_get_energy_vmap_and_direct_batched_1wave_parity():
+    """Fix 4: PolynomialNeuralNetwork.get_energy matches across single, direct batched,
+    jax.vmap, and jax.grad on both ring and mocked GPU 1-wave paths."""
+    B, s = _flat_form(generate((3, 2), 4))
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
+    rng = np.random.default_rng(404)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.1, (6, 5, 3)), dtype=jnp.float64)
+    nn = PolynomialNeuralNetwork(desc, [12, 8], key=jax.random.PRNGKey(9))
+    nn = nn.update_scaler(jax.vmap(desc)(xyz_b), jnp.linspace(-1.0, 1.0, 6, dtype=jnp.float64))
+
+    e_ref = jnp.stack([nn.get_energy(xyz_b[i]) for i in range(6)])
+    g_ref = jax.grad(nn.get_energy)(xyz_b[0])
+
+    np.testing.assert_allclose(nn.get_energy(xyz_b), e_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(jax.vmap(nn.get_energy)(xyz_b), e_ref, rtol=1e-13, atol=1e-13)
+
+    plan = desc._plan
+    plan._gpu_1wave_E_u8 = jnp.asarray(B, dtype=jnp.uint8)
+    plan._gpu_1wave_seg = jnp.asarray(s, dtype=jnp.int32)
+    plan._gpu_1wave_E_dtype = None
+    try:
+        np.testing.assert_allclose(nn.get_energy(xyz_b[0]), e_ref[0], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(nn.get_energy(xyz_b), e_ref, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(jax.vmap(nn.get_energy)(xyz_b), e_ref, rtol=1e-13, atol=1e-13)
+        g_1wave = jax.grad(nn.get_energy)(xyz_b[0])
+        np.testing.assert_allclose(g_1wave, g_ref, rtol=1e-12, atol=1e-12)
+    finally:
+        plan._gpu_1wave_E_u8 = None
+        plan._gpu_1wave_seg = None
+        plan._gpu_1wave_E_dtype = None
+
+
+@pytest.mark.parametrize("kernel", ["morse", "reciprocal"])
+def test_cpu_1wave_low_sym_and_hessian_routing_parity_and_no_leaks(kernel):
+    """CPU 1-wave routing for low-symmetry zero-compression bases (including M == P
+    singleton fast path) and scan-backed CPU Hessians must match y-space FP64
+    exactly with zero JAX tracer leaks and without mutating GPU 1-wave buffers."""
+    # Singleton basis (M == P, no symmetry compression) to exercise both _is_cpu_low_sym_1wave
+    # and the folded M == P skip in _energy_from_u_1wave.
+    B_sing, s_sing = _flat_form(generate((1, 1, 1, 1, 1), 3))
+    desc = PolynomialDescriptor.from_flat(
+        B_sing, s_sing, alpha=1.2, decay_kernel=kernel, dtype=jnp.float64
+    )
+    plan = desc._plan
+    rng = np.random.default_rng(515)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.3, (4, 5, 3)), dtype=jnp.float64)
+    xyz = xyz_b[0]
+
+    nn = PolynomialNeuralNetwork(desc, [12, 8], key=jax.random.PRNGKey(17))
+    nn = nn.update_scaler(
+        jax.vmap(desc)(xyz_b), jnp.linspace(-1.0, 1.0, 4, dtype=jnp.float64)
+    )
+    coeffs = jnp.asarray(rng.normal(0.0, 0.2, desc.feature_dim), dtype=jnp.float64)
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+
+    # Reference outputs via pure y-space path.
+    p_ref_1 = plan.eval_y(plan.coords_to_y(xyz))
+    p_ref_b = plan.eval_y(plan.coords_to_y(xyz_b))
+    pb = nn._prepare_first_layer_readout(jnp.float64)
+    nn_e_ref_b = nn._energy_from_y_ring(plan.coords_to_y(xyz_b), pb)
+    nn_e_ref_1, nn_f_ref_1 = plan.energy_and_forces(
+        xyz, lambda yv: nn._energy_from_y_ring(yv, pb)
+    )
+    _, _, nn_h_ref = plan.energy_forces_and_hessian_from_y(
+        xyz, lambda yv: nn._energy_from_y_ring(yv, pb, pure_lax=True)
+    )
+    lin_prep = plan.prepare_readout_weights(coeffs)
+    lin_e_ref_1, lin_f_ref_1 = plan.energy_and_forces(
+        xyz, lambda yv: plan.readout_from_y_prepared(yv, lin_prep)
+    )
+    _, _, lin_h_ref = plan.energy_forces_and_hessian_from_y(
+        xyz, lambda yv: plan.readout_from_y_prepared(yv, lin_prep, pure_lax=True)
+    )
+
+    # Force CPU low-sym 1-wave and CPU 1-wave Hessian eligibility on this small basis.
+    orig_platform = plan.platform
+    orig_gpu_e = plan._gpu_1wave_E_u8
+    orig_gpu_s = plan._gpu_1wave_seg
+    orig_gpu_d = plan._gpu_1wave_E_dtype
+    orig_be = plan.chosen_irred_backend
+    orig_bi = plan.basis_info
+    orig_m_irr = plan.m_irr_total
+    orig_is_low_sym = plan._is_cpu_low_sym_1wave
+    try:
+        plan.platform = "cpu"
+        plan._gpu_1wave_E_u8 = None
+        plan._gpu_1wave_seg = None
+        plan._gpu_1wave_E_dtype = None
+        plan.chosen_irred_backend = "cpu_scan"
+        plan._is_cpu_low_sym_1wave = lambda: True
+
+        # Lazy CPU 1-wave buffer creation inside jax.jit must not leak tracers.
+        with jax.checking_leaks():
+            p_got_1 = jax.jit(lambda x: desc(x))(xyz)
+            p_got_b = jax.jit(lambda xb: jax.vmap(desc)(xb))(xyz_b)
+            nn_e_1 = jax.jit(lambda x: nn.get_energy(x))(xyz)
+            nn_e_direct_b = jax.jit(lambda xb: nn.get_energy(xb))(xyz_b)
+            nn_e_vmap_b = jax.jit(lambda xb: jax.vmap(nn.get_energy)(xb))(xyz_b)
+            nn_ef_1 = jax.jit(lambda x: nn.get_energy_and_forces(x))(xyz)
+            nn_ef_b = jax.jit(lambda xb: jax.vmap(nn.get_energy_and_forces)(xb))(xyz_b)
+            lin_e_1 = jax.jit(lambda x: lin.get_energy(x))(xyz)
+            lin_ef_1 = jax.jit(lambda x: lin.get_energy_and_forces(x))(xyz)
+
+        assert plan._cpu_1wave_E_u8 is not None
+        assert plan._gpu_1wave_E_u8 is None  # GPU buffers stay untouched on CPU
+
+        np.testing.assert_allclose(p_got_1, p_ref_1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(p_got_b, p_ref_b, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nn_e_1, nn_e_ref_1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nn_e_direct_b, nn_e_ref_b, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nn_e_vmap_b, nn_e_ref_b, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nn_ef_1[0], nn_e_ref_1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nn_ef_1[1], nn_f_ref_1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nn_ef_b[0], nn_e_ref_b, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(lin_e_1, lin_e_ref_1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(lin_ef_1[0], lin_e_ref_1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(lin_ef_1[1], lin_f_ref_1, rtol=1e-12, atol=1e-12)
+
+        # CPU 1-wave Hessian routing checks + FP64 parity for both NN and Linear.
+        plan.m_irr_total = 40_000
+        assert plan._should_use_cpu_1wave_hessian(jnp.float64) is True
+        assert plan._should_use_1wave_hessian(jnp.float64) is True
+        nn_h_got = jax.jit(lambda x: nn.get_hessian(x))(xyz)
+        lin_h_got = jax.jit(lambda x: lin.get_hessian(x))(xyz)
+        np.testing.assert_allclose(nn_h_got, nn_h_ref, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(lin_h_got, lin_h_ref, rtol=1e-11, atol=1e-11)
+
+        # Non-scan backends and small cpu_scan bases stay off CPU 1-wave Hessian.
+        plan.chosen_irred_backend = "star_chord"
+        assert plan._should_use_cpu_1wave_hessian(jnp.float64) is False
+        plan.chosen_irred_backend = "xla"
+        assert plan._should_use_cpu_1wave_hessian(jnp.float64) is False
+        plan.chosen_irred_backend = "cpu_scan"
+        plan.m_irr_total = 16_000
+        assert plan._should_use_cpu_1wave_hessian(jnp.float64) is False
+        plan.m_irr_total = 40_000
+        plan.basis_info = BasisInfo(
+            num_atoms=5, num_flat_mono=2_500_000, num_poly=plan.raw_num_poly, max_degree=3
+        )
+        assert plan._should_use_cpu_1wave_hessian(jnp.float64) is False
+    finally:
+        plan.platform = orig_platform
+        plan._gpu_1wave_E_u8 = orig_gpu_e
+        plan._gpu_1wave_seg = orig_gpu_s
+        plan._gpu_1wave_E_dtype = orig_gpu_d
+        plan.chosen_irred_backend = orig_be
+        plan.basis_info = orig_bi
+        plan.m_irr_total = orig_m_irr
+        plan._is_cpu_low_sym_1wave = orig_is_low_sym

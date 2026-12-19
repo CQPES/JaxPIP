@@ -328,11 +328,32 @@ class PolynomialNeuralNetwork(eqx.Module):
 
     def _energy_from_u_1wave(self, u: jax.Array) -> jax.Array:
         plan = self.descriptor._plan
+        dt = u.dtype
+        scale, offset = self.scaler.scale_and_offset(dt)
+        l0 = self.layers.layers[0]
+        w0 = l0.weight.astype(dt) if l0.weight.dtype != dt else l0.weight
+        W0_T = w0.T
+        W0_eff = scale[:, None] * W0_T
+        b_eff = _mm_hi(offset, W0_T)
+        if l0.bias is not None:
+            b0 = l0.bias.astype(dt) if l0.bias.dtype != dt else l0.bias
+            b_eff = b0 + b_eff
+
+        if plan.basis_info.num_flat_mono == plan.raw_num_poly:
+            E, _ = plan._get_1wave_E_and_seg(dt)
+            E_nc = E[1:]
+            if u.ndim == 1:
+                p_nc = jnp.exp(_mm_hi(E_nc, u))
+                return self._eval_tail_from_h0(_mm_hi(p_nc, W0_eff) + b_eff)
+            p_nc_T = jnp.exp(_mm_hi(E_nc, u.T))
+            h0 = _mm_hi(W0_eff.T, p_nc_T).T + b_eff
+            return jax.vmap(self._eval_tail_from_h0)(h0)
+
         p_full = plan._eval_p_from_u_1wave(u)
-        X = self.scaler.rescale_p(p_full[..., 1:])
-        if X.ndim == 1:
-            return self._eval_all_layers(X)
-        return jax.vmap(self._eval_all_layers)(X)
+        h0 = _mm_hi(p_full[..., 1:], W0_eff) + b_eff
+        if h0.ndim == 1:
+            return self._eval_tail_from_h0(h0)
+        return jax.vmap(self._eval_tail_from_h0)(h0)
 
     def get_energy(
         self,
@@ -340,12 +361,72 @@ class PolynomialNeuralNetwork(eqx.Module):
     ) -> jax.Array:
         if self.descriptor.feature_dim <= 1:
             p_full = self.descriptor(xyz)
-            X = self.scaler.rescale_p(p_full[1:])
-            return self._eval_all_layers(X)
+            X = self.scaler.rescale_p(p_full[..., 1:])
+            if X.ndim == 1:
+                return self._eval_all_layers(X)
+            return jax.vmap(self._eval_all_layers)(X)
 
         plan = self.descriptor._plan
-        pb = self._prepare_first_layer_readout(xyz.dtype)
-        return self._energy_from_y_ring(plan.coords_to_y(xyz), pb)
+        l0_w = self.layers.layers[0].weight
+        if (
+            xyz.ndim <= 3
+            and not is_export_or_symbolic_tracing(xyz)
+            and not has_ad_tracer(xyz, l0_w)
+            and plan._gpu_1wave_E_u8 is None
+            and plan._is_cpu_low_sym_1wave()
+        ):
+            plan._ensure_cpu_1wave_arrays()
+            return self._energy_from_u_1wave(plan._coords_to_u(xyz))
+        if (
+            is_export_or_symbolic_tracing(xyz)
+            or plan._gpu_1wave_E_u8 is None
+            or has_ad_tracer(xyz, l0_w)
+        ):
+            pb = self._prepare_first_layer_readout(xyz.dtype)
+            return self._energy_from_y_ring(plan.coords_to_y(xyz), pb)
+
+        if xyz.ndim >= 3:
+            batch_size = int(xyz.shape[0])
+            if xyz.ndim == 3 and plan._should_use_gpu_1wave(batch_size, xyz.dtype):
+                return self._energy_from_u_1wave(plan._coords_to_u(xyz))
+            use_sc_pure = (
+                plan.chosen_irred_backend == "star_chord"
+                and batch_size >= int(plan._GPU_STAR_CHORD_MIN_BATCH)
+            )
+            pb = self._prepare_first_layer_readout(xyz.dtype)
+            return self._energy_from_y_ring(
+                plan.coords_to_y(xyz), pb, pure_lax=use_sc_pure
+            )
+
+        @custom_batching.custom_vmap
+        def _nn_e_1d(x1: jax.Array) -> jax.Array:
+            if plan._should_use_gpu_1wave(1, x1.dtype):
+                return self._energy_from_u_1wave(plan._coords_to_u(x1))
+            pb = self._prepare_first_layer_readout(x1.dtype)
+            return self._energy_from_y_ring(plan.coords_to_y(x1), pb)
+
+        @_nn_e_1d.def_vmap
+        def _nn_e_vmap(axis_size, in_b, xb):
+            if not in_b[0]:
+                return _nn_e_1d(xb), False
+            if isinstance(axis_size, int) and plan._should_use_gpu_1wave(
+                axis_size, xb.dtype
+            ):
+                return self._energy_from_u_1wave(plan._coords_to_u(xb)), True
+            use_sc_pure = (
+                isinstance(axis_size, int)
+                and plan.chosen_irred_backend == "star_chord"
+                and axis_size >= int(plan._GPU_STAR_CHORD_MIN_BATCH)
+            )
+            pb = self._prepare_first_layer_readout(xb.dtype)
+            return (
+                self._energy_from_y_ring(
+                    plan.coords_to_y(xb), pb, pure_lax=use_sc_pure
+                ),
+                True,
+            )
+
+        return _nn_e_1d(xyz)
 
     def get_energy_and_forces(
         self,
@@ -357,6 +438,15 @@ class PolynomialNeuralNetwork(eqx.Module):
 
         plan = self.descriptor._plan
         l0_w = self.layers.layers[0].weight
+        if (
+            xyz.ndim <= 3
+            and not is_export_or_symbolic_tracing(xyz)
+            and not has_ad_tracer(xyz, l0_w)
+            and plan._gpu_1wave_E_u8 is None
+            and plan._is_cpu_low_sym_1wave()
+        ):
+            plan._ensure_cpu_1wave_arrays()
+            return plan._energy_and_forces_from_u(xyz, self._energy_from_u_1wave)
         if (
             is_export_or_symbolic_tracing(xyz)
             or plan._gpu_1wave_E_u8 is None
@@ -412,7 +502,7 @@ class PolynomialNeuralNetwork(eqx.Module):
             V, f = self.get_energy_and_forces(xyz)
             H = jax.hessian(self.get_energy)(xyz).reshape((3 * xyz.shape[0],) * 2)
             return V, f, H
-        if plan._should_use_gpu_1wave_hessian(xyz.dtype):
+        if plan._should_use_1wave_hessian(xyz.dtype):
             return plan.energy_forces_and_hessian_from_u_1wave(
                 xyz, self._energy_from_u_1wave
             )

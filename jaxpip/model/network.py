@@ -56,11 +56,14 @@ class FeatureScaler(eqx.Module):
     def scale_and_offset(self, dtype) -> Tuple[jax.Array, jax.Array]:
         p_min = self.p_min.astype(dtype) if self.p_min.dtype != dtype else self.p_min
         p_max = self.p_max.astype(dtype) if self.p_max.dtype != dtype else self.p_max
-        two = jnp.asarray(2.0, dtype=dtype)
+        zero = jnp.asarray(0.0, dtype=dtype)
         one = jnp.asarray(1.0, dtype=dtype)
-        eps = jnp.asarray(self.eps, dtype=dtype)
-        scale = two / (p_max - p_min + eps)
-        offset = -one - p_min * scale
+        two = jnp.asarray(2.0, dtype=dtype)
+        span = p_max - p_min
+        nonzero = span > zero
+        safe_span = jnp.where(nonzero, span, one)
+        scale = jnp.where(nonzero, two / safe_span, zero)
+        offset = jnp.where(nonzero, -one - p_min * scale, zero)
         return scale, offset
 
     def rescale_p(
@@ -78,8 +81,7 @@ class FeatureScaler(eqx.Module):
         v_min = self.V_min.astype(dt) if self.V_min.dtype != dt else self.V_min
         v_max = self.V_max.astype(dt) if self.V_max.dtype != dt else self.V_max
         half = jnp.asarray(0.5, dtype=dt)
-        eps = jnp.asarray(self.eps, dtype=dt)
-        return V_scaled * (half * (v_max - v_min + eps)) + half * (v_max + v_min)
+        return V_scaled * (half * (v_max - v_min)) + half * (v_max + v_min)
 
 
 class PolynomialNeuralNetwork(eqx.Module):

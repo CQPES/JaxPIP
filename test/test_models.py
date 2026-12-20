@@ -248,3 +248,84 @@ def test_nn_custom_activation_save_load_roundtrip(water_desc, tmp_path):
     e_leg = jax.vmap(loaded_legacy.get_energy)(xyzs)
     chex.assert_trees_all_close(e_ref, e_leg, atol=1e-14)
 
+
+# ------------------------------------------------------------------
+# FeatureScaler exact zero-bias & zero-span AD safety
+# ------------------------------------------------------------------
+def test_feature_scaler_tiny_span_and_zero_span_ad_safety():
+    from jaxpip.model import FeatureScaler
+
+    # Includes a tiny non-zero span (1e-13, smaller than legacy eps=1e-12)
+    # alongside a regular span and an exact zero-span (constant) feature.
+    p_min = jnp.asarray([1.0e-14, 0.25, 3.0], dtype=jnp.float64)
+    p_max = jnp.asarray([1.1e-13, 1.75, 3.0], dtype=jnp.float64)
+    scaler = FeatureScaler(
+        p_min=p_min,
+        p_max=p_max,
+        V_min=jnp.asarray(-1.0e-13, dtype=jnp.float64),
+        V_max=jnp.asarray(1.0e-13, dtype=jnp.float64),
+    )
+
+    # Tiny span maps endpoints exactly to [-1, +1] (no eps=1e-12 shrinkage bias);
+    # zero-span feature maps cleanly to 0.0 without division by zero.
+    np.testing.assert_allclose(
+        np.asarray(scaler.rescale_p(p_min)), [-1.0, -1.0, 0.0], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        np.asarray(scaler.rescale_p(p_max)), [1.0, 1.0, 0.0], rtol=1e-12, atol=1e-12
+    )
+    p_mid = 0.5 * (p_min + p_max)
+    np.testing.assert_allclose(
+        np.asarray(scaler.rescale_p(p_mid)), [0.0, 0.0, 0.0], rtol=1e-12, atol=1e-12
+    )
+
+    # AD through rescale_p and scale_and_offset is finite with zero NaN on zero-span entry.
+    grad_p = jax.grad(lambda x: jnp.sum(scaler.rescale_p(x)))(p_mid)
+    assert np.all(np.isfinite(np.asarray(grad_p)))
+    np.testing.assert_allclose(
+        np.asarray(grad_p), [2.0 / 1.0e-13, 2.0 / 1.5, 0.0], rtol=1e-12, atol=1e-12
+    )
+
+    # unscale_V maps [-1, +1] exactly to [V_min, V_max] even for tiny energy spans.
+    np.testing.assert_allclose(
+        float(scaler.unscale_V(jnp.asarray(-1.0, dtype=jnp.float64))),
+        -1.0e-13,
+        rtol=1e-14,
+        atol=0.0,
+    )
+    np.testing.assert_allclose(
+        float(scaler.unscale_V(jnp.asarray(1.0, dtype=jnp.float64))),
+        1.0e-13,
+        rtol=1e-14,
+        atol=0.0,
+    )
+
+
+def test_nn_folded_readout_matches_explicit_tiny_span_scaler(water_desc):
+    import equinox as eqx
+    from jaxpip.model import FeatureScaler
+
+    model = PolynomialNeuralNetwork(
+        descriptor=water_desc,
+        hidden_layers=[4],
+        key=jax.random.PRNGKey(42),
+        activation="tanh",
+    )
+    p0 = water_desc(jnp.asarray(WATER_XYZ))[1:]
+    # Give every non-constant feature a tiny 1e-13 span so legacy +1e-12 would fail.
+    p_min = p0 - 0.5e-13
+    p_max = p0 + 0.5e-13
+    tiny_scaler = FeatureScaler(
+        p_min=p_min,
+        p_max=p_max,
+        V_min=jnp.asarray(-0.5, dtype=jnp.float64),
+        V_max=jnp.asarray(0.5, dtype=jnp.float64),
+    )
+    model = eqx.tree_at(lambda m: m.scaler, model, tiny_scaler)
+
+    xyz = jnp.asarray(WATER_XYZ)
+    e_folded, f_folded = model.get_energy_and_forces(xyz)
+    e_explicit = model._eval_all_layers(model.scaler.rescale_p(p0))
+    np.testing.assert_allclose(float(e_folded), float(e_explicit), rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(np.asarray(f_folded)))
+

@@ -23,6 +23,7 @@ from jaxpip.descriptor._backends import (
     _tile_batch_scan,
     _tile_batch_scan_2,
     build_cpu_chunked_scan_irred,
+    build_gpu_u_chunked_irred,
     build_pure_lax_chunked_irred as _build_pure_lax_chunked_irred,
     build_xla_scatter_free_irred,
     has_ad_tracer,
@@ -781,6 +782,10 @@ class CompiledBasisPlan:
                         return build_xla_scatter_free_irred(
                             rem_exps, rem_lens, rem_max_d, self.dtype
                         )
+                    if self.platform == "gpu" and rem_m > 8192:
+                        return build_gpu_u_chunked_irred(
+                            rem_exps, rem_lens, rem_max_d, self.dtype
+                        )
                     return build_pure_lax_chunked_irred(
                         rem_exps, rem_lens, rem_max_d, self.dtype
                     )
@@ -910,7 +915,15 @@ class CompiledBasisPlan:
             return n_cols * m * self.num_dist <= max_flops
         if self.chosen_irred_backend == "xla":
             return self._should_use_gpu_1wave(1, dt)
-        # Pallas / hybrid backends would otherwise run lax.scan under jax.hessian.
+        # Hybrid Star-Chord + remainder bases that already eliminated >=50% of
+        # flat monomials stay on the compressed Star-Chord + GPU u-space
+        # remainder path instead of expanding all M raw monomials in 1-wave.
+        # Non-Star-Chord bases (e.g. pure algebraic pallas/cpu_scan) keep the
+        # 512 MB 1-wave tangent guard so medium bases avoid lazy Star-Chord overhead.
+        if self.star_chord_plan is not None and self.m_sc_saved > 0:
+            rem_m = self.m_irr_total - self.m_sc_saved
+            if rem_m <= (m // 2):
+                return False
         return n_cols * m * (4 if is_f32 else 8) <= 512_000_000
 
     def _ensure_cpu_1wave_arrays(self) -> None:

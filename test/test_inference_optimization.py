@@ -1190,9 +1190,20 @@ def test_gpu_1wave_hessian_routing_other_backends():
     huge = _mock_gpu_plan("pallas", 6_000_000, 8, 28)
     assert huge._should_use_gpu_1wave_hessian(jnp.float32) is False
     assert huge._should_use_gpu_1wave_hessian(jnp.float64) is False
-    # Hybrid Star-Chord + pallas remainder falls through to the tangent guard as well.
+    # Hybrid Star-Chord + pallas remainder with no SC savings falls through to the tangent guard.
     hybrid = _mock_gpu_plan("star_chord+pallas", 237_336, 8, 28)
     assert hybrid._should_use_gpu_1wave_hessian(jnp.float32) is True
+    # Hybrid Star-Chord + pallas with real SC elimination (rem_m <= M/2) keeps
+    # the compressed Star-Chord + GPU u-space remainder path instead of 1-wave.
+    hybrid_sc = _mock_gpu_plan("star_chord+pallas", 749_398, 9, 36, m_irr=300_000)
+    hybrid_sc.star_chord_plan = object()
+    hybrid_sc.m_sc_saved = 293_000  # rem_m = 7_000 <= M/2
+    assert hybrid_sc._should_use_gpu_1wave_hessian(jnp.float64) is False
+    # If Star-Chord eliminated little and rem_m > M/2, 1-wave still wins (within 512 MB guard).
+    hybrid_low = _mock_gpu_plan("star_chord+pallas", 1_344_904, 8, 28, m_irr=1_200_000)
+    hybrid_low.star_chord_plan = object()
+    hybrid_low.m_sc_saved = 70_000  # rem_m = 1_130_000 > M/2
+    assert hybrid_low._should_use_gpu_1wave_hessian(jnp.float64) is True
     # xla delegates to _should_use_gpu_1wave(1, dt).
     xla_plan = _mock_gpu_plan("xla", 1_001, 5, 10, m_irr=311)
     for dt in (jnp.float64, jnp.float32):

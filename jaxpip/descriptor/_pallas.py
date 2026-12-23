@@ -10,7 +10,12 @@ from jax import custom_batching
 from jax import numpy as jnp
 import numpy as np
 
-from jaxpip.descriptor._backends import _extract_factors_fast, _mm_hi
+from jaxpip.descriptor._backends import (
+    _extract_factors_fast,
+    _mm_hi,
+    _tile_batch_scan,
+    _tile_batch_scan_2,
+)
 
 try:
     from jax.experimental import pallas as pl
@@ -84,38 +89,55 @@ class PallasOrbitEvaluator:
         self.dtype = dtype
 
         max_orb_len = int(orb_lens.max()) if orb_lens.size else 1
-        if max_orb_len <= 32:
-            block_m_fwd = 32
-        elif max_orb_len <= 64:
-            block_m_fwd = 64
-        else:
-            block_m_fwd = 128
-        self.block_m_fwd = block_m_fwd
-        self.single_tile_per_orbit = max_orb_len <= block_m_fwd
-
-        orb_offsets = np.zeros(self.num_orbits + 1, dtype=np.int32)
-        np.cumsum(orb_lens, out=orb_offsets[1:])
-
-        tiles_per_orb = np.maximum(1, (orb_lens + block_m_fwd - 1) // block_m_fwd)
-        n_fwd_tiles = int(tiles_per_orb.sum())
-        self.n_fwd_tiles = n_fwd_tiles
-
+        self.is_singleton = (max_orb_len == 1 and self.num_monos == self.num_orbits and self.num_orbits > 0)
         fwd_factors = _extract_factors_fast(exps_u8, self.max_deg)
-        padded_fwd_len = n_fwd_tiles * block_m_fwd
-        tiled_factors = np.zeros((self.max_deg, padded_fwd_len), dtype=np.int32)
-        tiled_valid = np.zeros(padded_fwd_len, dtype=np.bool_)
-        tile_orb_id = np.repeat(
-            np.arange(self.num_orbits, dtype=np.int32), tiles_per_orb
-        )
 
-        tile_offsets = np.zeros(self.num_orbits + 1, dtype=np.int32)
-        np.cumsum(tiles_per_orb, out=tile_offsets[1:])
-        if self.num_monos > 0:
-            m_orb = np.repeat(np.arange(self.num_orbits, dtype=np.int32), orb_lens)
-            rel_in_orb = np.arange(self.num_monos, dtype=np.int32) - orb_offsets[m_orb]
-            dst_idx = tile_offsets[m_orb] * block_m_fwd + rel_in_orb
-            tiled_factors[:, dst_idx] = fwd_factors
-            tiled_valid[dst_idx] = True
+        if self.is_singleton:
+            # Pack 128 consecutive singleton orbits per tile: 0% wasted lanes and
+            # 100% coalesced (B, P) stores instead of 31/32 padded lanes + strided writes.
+            block_m_fwd = 128
+            self.block_m_fwd = block_m_fwd
+            self.single_tile_per_orbit = True
+            n_fwd_tiles = max(1, (self.num_orbits + block_m_fwd - 1) // block_m_fwd)
+            self.n_fwd_tiles = n_fwd_tiles
+            padded_fwd_len = n_fwd_tiles * block_m_fwd
+            tiled_factors = np.zeros((self.max_deg, padded_fwd_len), dtype=np.int32)
+            tiled_valid = np.zeros(padded_fwd_len, dtype=np.bool_)
+            tiled_factors[:, : self.num_monos] = fwd_factors
+            tiled_valid[: self.num_monos] = True
+            tile_orb_id = np.arange(n_fwd_tiles, dtype=np.int32)
+        else:
+            if max_orb_len <= 32:
+                block_m_fwd = 32
+            elif max_orb_len <= 64:
+                block_m_fwd = 64
+            else:
+                block_m_fwd = 128
+            self.block_m_fwd = block_m_fwd
+            self.single_tile_per_orbit = max_orb_len <= block_m_fwd
+
+            orb_offsets = np.zeros(self.num_orbits + 1, dtype=np.int32)
+            np.cumsum(orb_lens, out=orb_offsets[1:])
+
+            tiles_per_orb = np.maximum(1, (orb_lens + block_m_fwd - 1) // block_m_fwd)
+            n_fwd_tiles = int(tiles_per_orb.sum())
+            self.n_fwd_tiles = n_fwd_tiles
+
+            padded_fwd_len = n_fwd_tiles * block_m_fwd
+            tiled_factors = np.zeros((self.max_deg, padded_fwd_len), dtype=np.int32)
+            tiled_valid = np.zeros(padded_fwd_len, dtype=np.bool_)
+            tile_orb_id = np.repeat(
+                np.arange(self.num_orbits, dtype=np.int32), tiles_per_orb
+            )
+
+            tile_offsets = np.zeros(self.num_orbits + 1, dtype=np.int32)
+            np.cumsum(tiles_per_orb, out=tile_offsets[1:])
+            if self.num_monos > 0:
+                m_orb = np.repeat(np.arange(self.num_orbits, dtype=np.int32), orb_lens)
+                rel_in_orb = np.arange(self.num_monos, dtype=np.int32) - orb_offsets[m_orb]
+                dst_idx = tile_offsets[m_orb] * block_m_fwd + rel_in_orb
+                tiled_factors[:, dst_idx] = fwd_factors
+                tiled_valid[dst_idx] = True
 
         self.fwd_factors_j = jnp.asarray(tiled_factors, dtype=jnp.int32)
         self.fwd_valid_j = jnp.asarray(tiled_valid, dtype=jnp.bool_)
@@ -141,13 +163,14 @@ class PallasOrbitEvaluator:
         self.bwd_seg_j = jnp.asarray(bwd_seg, dtype=jnp.int32)
         self.bwd_valid_j = jnp.asarray(bwd_valid, dtype=jnp.bool_)
 
-        # Compact uint8 chunks for zero-atomic FP32 cuBLAS SGEMM backward
-        # Only worthwhile for medium-to-small D (<= 96); for large D, sparse
-        # factor kernels or 1-wave row-major GEMM avoid >95% zero-multiply waste.
+        # Compact uint8 chunks for zero-atomic cuBLAS GEMM backward.
+        # FP32 beats sparse atomics up to D <= 96; FP64 on 1/64-FP64 Ada GPUs beats
+        # global FP64 atomic-scatter up to D <= 30 (e.g. A5B2C D=28, FI_A2B6 D=28),
+        # while D >= 36 (e.g. A6B2C D=36) stays on B_tile=512 sparse Pallas.
+        is_f32 = jnp.dtype(dtype) == jnp.float32
         if (
             self.num_monos > 32768
-            and self.num_dist <= 96
-            and jnp.dtype(dtype) == jnp.float32
+            and (self.num_dist <= 96 if is_f32 else self.num_dist <= 30)
         ):
             chunk_sgemm = 32768
             n_sgemm_chunks = max(1, (self.num_monos + chunk_sgemm - 1) // chunk_sgemm)
@@ -185,7 +208,7 @@ class PallasOrbitEvaluator:
 
         self._call_1d = self._build_callable()
 
-    def eval_2d_fwd(self, y_2d: jax.Array) -> jax.Array:
+    def _eval_2d_fwd_core(self, y_2d: jax.Array) -> jax.Array:
         B = y_2d.shape[0]
         dt = y_2d.dtype
         y_pad = jnp.concatenate([jnp.ones((B, 1), dtype=dt), y_2d], axis=1)
@@ -193,6 +216,60 @@ class PallasOrbitEvaluator:
         BM = self.block_m_fwd
         P = self.num_orbits
         single_tile = self.single_tile_per_orbit
+
+        if self.is_singleton:
+            if B == 1:
+                def fwd_sing_b1_kernel(yp_ref, fac_ref, out_ref):
+                    pid_t = pl.program_id(0)
+                    p_offs = pid_t * BM + jnp.arange(BM)
+                    p_mask = p_offs < P
+                    ms = pl.dslice(pid_t * BM, BM)
+                    f0 = plgpu.load(fac_ref.at[0, ms])
+                    prod = plgpu.load(yp_ref.at[0, f0], mask=p_mask, other=0.0)
+                    for c in range(1, K):
+                        fc = plgpu.load(fac_ref.at[c, ms])
+                        prod = prod * plgpu.load(yp_ref.at[0, fc], mask=p_mask, other=1.0)
+                    plgpu.store(out_ref.at[0, p_offs], prod, mask=p_mask)
+
+                return pl.pallas_call(
+                    fwd_sing_b1_kernel,
+                    out_shape=jax.ShapeDtypeStruct((1, P), dt),
+                    grid=(self.n_fwd_tiles,),
+                    backend="triton",
+                )(y_pad, self.fwd_factors_j)
+
+            BB = 16 if B <= 32 else 32
+            grid_b = (B + BB - 1) // BB
+
+            def fwd_sing_2d_kernel(yp_ref, fac_ref, out_ref):
+                pid_t = pl.program_id(0)
+                pid_b = pl.program_id(1)
+                b_offs = pid_b * BB + jnp.arange(BB)
+                b_mask = b_offs < B
+                p_offs = pid_t * BM + jnp.arange(BM)
+                p_mask = p_offs < P
+                m2d = b_mask[:, None] & p_mask[None, :]
+                ms = pl.dslice(pid_t * BM, BM)
+                f0 = plgpu.load(fac_ref.at[0, ms])
+                prod = plgpu.load(
+                    yp_ref.at[b_offs[:, None], f0[None, :]], mask=m2d, other=0.0
+                )
+                for c in range(1, K):
+                    fc = plgpu.load(fac_ref.at[c, ms])
+                    vc = plgpu.load(
+                        yp_ref.at[b_offs[:, None], fc[None, :]], mask=m2d, other=1.0
+                    )
+                    prod = prod * vc
+                plgpu.store(
+                    out_ref.at[b_offs[:, None], p_offs[None, :]], prod, mask=m2d
+                )
+
+            return pl.pallas_call(
+                fwd_sing_2d_kernel,
+                out_shape=jax.ShapeDtypeStruct((B, P), dt),
+                grid=(self.n_fwd_tiles, grid_b),
+                backend="triton",
+            )(y_pad, self.fwd_factors_j)
 
         if B == 1:
             def fwd_b1_kernel(yp_ref, fac_ref, val_ref, orb_ref, *out_refs):
@@ -274,10 +351,24 @@ class PallasOrbitEvaluator:
             backend="triton",
         )(y_pad, self.fwd_factors_j, self.fwd_valid_j, self.fwd_tile_orb_j, z)
 
-    def _eval_2d_bwd_fp32_sgemm(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
-        """Zero-atomic memory-bounded chunked SGEMM backward for FP32 batched training."""
+    def eval_2d_fwd(self, y_2d: jax.Array) -> jax.Array:
+        B = y_2d.shape[0]
+        if (
+            isinstance(B, int)
+            and B > 512
+            and B * self.num_orbits * jnp.dtype(y_2d.dtype).itemsize > 128_000_000
+        ):
+            return _tile_batch_scan(self._eval_2d_fwd_core, y_2d, 512)
+        return self._eval_2d_fwd_core(y_2d)
+
+    def _eval_2d_bwd_gemm(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+        """Zero-atomic memory-bounded chunked GEMM backward (FP32 D<=96, FP64 D<=30)."""
         B = y_2d.shape[0]
         dt = y_2d.dtype
+        # Keep FP64 (B_tile, 32768) = 64 MiB inside 72 MiB L2 on Ada GPUs (vs 128 MiB spill at B=512).
+        b_tile = 256 if dt == jnp.float64 else 512
+        if isinstance(B, int) and B > b_tile:
+            return _tile_batch_scan_2(self._eval_2d_bwd_gemm, y_2d, gp_2d, b_tile)
         K = self.max_deg
         y_pad = jnp.concatenate([jnp.ones((B, 1), dtype=dt), y_2d], axis=1)
         gp_pad = jnp.concatenate([gp_2d, jnp.zeros((B, 1), dtype=dt)], axis=1)
@@ -299,12 +390,9 @@ class PallasOrbitEvaluator:
         safe_y = jnp.where(y_2d != 0.0, y_2d, jnp.ones_like(y_2d))
         return jnp.where(y_2d != 0.0, gy_y / safe_y, jnp.zeros_like(y_2d))
 
-    def eval_2d_bwd(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+    def _eval_2d_bwd_pallas_core(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
         B = y_2d.shape[0]
         dt = y_2d.dtype
-        if dt == jnp.float32 and B >= 32 and self._sg_exp_j is not None:
-            return self._eval_2d_bwd_fp32_sgemm(y_2d, gp_2d)
-
         D = self.num_dist
         y_pad = jnp.concatenate([jnp.ones((B, 1), dtype=dt), y_2d], axis=1)
         K = self.max_deg
@@ -413,6 +501,30 @@ class PallasOrbitEvaluator:
         )
         return jnp.sum(gy_part, axis=0)
 
+    def eval_2d_bwd(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+        B = y_2d.shape[0]
+        dt = y_2d.dtype
+        use_gemm = (
+            self._sg_exp_j is not None
+            and isinstance(B, int)
+            and (B >= 32 if dt == jnp.float32 else B >= 64)
+        )
+        if use_gemm:
+            return jax.lax.cond(
+                jnp.all(y_2d != 0.0),
+                lambda args: self._eval_2d_bwd_gemm(args[0], args[1]),
+                lambda args: self._eval_2d_bwd_pallas(args[0], args[1]),
+                (y_2d, gp_2d),
+            )
+        return self._eval_2d_bwd_pallas(y_2d, gp_2d)
+
+    def _eval_2d_bwd_pallas(self, y_2d: jax.Array, gp_2d: jax.Array) -> jax.Array:
+        B = y_2d.shape[0]
+        if isinstance(B, int) and B > 512:
+            # Keep (B_tile, P) L2-resident and preserve n_split=16 (4x less atomic contention).
+            return _tile_batch_scan_2(self._eval_2d_bwd_pallas_core, y_2d, gp_2d, 512)
+        return self._eval_2d_bwd_pallas_core(y_2d, gp_2d)
+
     def _build_callable(self):
         @custom_batching.custom_vmap
         def fwd_vmap(y_1d: jax.Array) -> jax.Array:
@@ -458,7 +570,7 @@ class PallasOrbitEvaluator:
 def _build_gpu_adaptive_star_chord(
     sc_fn: Callable[[jax.Array], jax.Array],
     small_eval: Any = None,
-    min_sc_batch: int = 64,
+    min_sc_batch: int = 8,
     *,
     evaluator_factory=None,
 ) -> Callable[[jax.Array], jax.Array]:

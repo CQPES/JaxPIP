@@ -20,6 +20,8 @@ from jaxpip.descriptor._backends import (
     _extract_factors_fast,
     _mm_hi,
     _mm_hi_export_safe,
+    _tile_batch_scan,
+    _tile_batch_scan_2,
     build_cpu_chunked_scan_irred,
     build_pure_lax_chunked_irred as _build_pure_lax_chunked_irred,
     build_xla_scatter_free_irred,
@@ -90,12 +92,117 @@ def build_pure_lax_chunked_irred(
     )
 
 
+def _query_gpu_vram_bytes() -> int:
+    """Return device-0 GPU memory limit in bytes, or 0 if unavailable."""
+    try:
+        devs = jax.devices("gpu")
+        if not devs:
+            return 0
+        stats = devs[0].memory_stats()
+        if isinstance(stats, dict) and stats.get("bytes_limit"):
+            return int(stats["bytes_limit"])
+    except Exception:
+        pass
+    return 0
+
+
+def _build_gpu_vram_tiled_sc(
+    sc_fn: Callable[[jax.Array], jax.Array],
+    peak_elems_per_frame: int,
+    vram_bytes: int,
+) -> Callable[[jax.Array], jax.Array]:
+    """VRAM-budget batch tiling wrapper for Star-Chord on memory-constrained GPUs.
+
+    Transparent pass-through (zero rematerialization / overhead) whenever the
+    batch fits inside ``0.38 * vram_bytes``; otherwise tiles forward and VJP
+    over large ``lax.scan`` chunks (``512``–``2048``) to avoid OOM on 12 GB GPUs.
+    """
+    if vram_bytes <= 0 or peak_elems_per_frame <= 0:
+        return sc_fn
+
+    def _tile_for(batch_size: int, dt: Any, *, is_bwd: bool) -> int:
+        if not isinstance(batch_size, int) or batch_size <= 256:
+            return 0
+        mult = 3 if is_bwd else 1.2
+        bpf = int(peak_elems_per_frame * mult * jnp.dtype(dt).itemsize)
+        if batch_size * bpf <= int(0.42 * vram_bytes):
+            return 0
+        target = int(0.25 * vram_bytes)
+        for cand in (2048, 1024, 512, 256, 128):
+            if cand < batch_size and cand * bpf <= target:
+                return cand
+        return min(128, batch_size) if batch_size > 128 else 0
+
+    def _fwd_2d(y_b: jax.Array) -> jax.Array:
+        tile = _tile_for(y_b.shape[0], y_b.dtype, is_bwd=False)
+        if tile > 0:
+            return _tile_batch_scan(sc_fn, y_b, tile)
+        return sc_fn(y_b)
+
+    def _bwd_2d(y_b: jax.Array, gp_b: jax.Array) -> jax.Array:
+        tile = _tile_for(y_b.shape[0], y_b.dtype, is_bwd=True)
+
+        def _vjp_chunk(yc: jax.Array, gc: jax.Array) -> jax.Array:
+            _, vjp_fn = jax.vjp(sc_fn, yc)
+            return vjp_fn(gc)[0]
+
+        if tile > 0:
+            return _tile_batch_scan_2(_vjp_chunk, y_b, gp_b, tile)
+        return _vjp_chunk(y_b, gp_b)
+
+    @custom_batching.custom_vmap
+    def _fwd_1d(y_1d: jax.Array) -> jax.Array:
+        return sc_fn(y_1d)
+
+    @_fwd_1d.def_vmap
+    def _fwd_vmap(axis_size, in_b, y_b):
+        if not in_b[0]:
+            return _fwd_1d(y_b), False
+        return _fwd_2d(y_b), True
+
+    @custom_batching.custom_vmap
+    def _bwd_1d(y_1d: jax.Array, gp_1d: jax.Array) -> jax.Array:
+        _, vjp_fn = jax.vjp(sc_fn, y_1d)
+        return vjp_fn(gp_1d)[0]
+
+    @_bwd_1d.def_vmap
+    def _bwd_vmap(axis_size, in_b, y_b, gp_b):
+        if not in_b[0]:
+            y_b = jnp.broadcast_to(y_b, (axis_size,) + y_b.shape)
+        if not in_b[1]:
+            gp_b = jnp.broadcast_to(gp_b, (axis_size,) + gp_b.shape)
+        return _bwd_2d(y_b, gp_b), True
+
+    @jax.custom_vjp
+    def _op_1d(y_1d: jax.Array) -> jax.Array:
+        return _fwd_1d(y_1d)
+
+    _op_1d.defvjp(lambda y: (_fwd_1d(y), y), lambda y, gp: (_bwd_1d(y, gp),))
+
+    def _call(y: jax.Array) -> jax.Array:
+        if has_jvp_tracer(y) or is_export_or_symbolic_tracing(y):
+            return sc_fn(y)
+        if y.ndim == 1:
+            return _op_1d(y)
+        orig_batch = y.shape[:-1]
+        if all(isinstance(d, int) for d in orig_batch):
+            B = math.prod(orig_batch)
+            if _tile_for(B, y.dtype, is_bwd=True) > 0:
+                y2 = y.reshape((B, y.shape[-1]))
+                out2 = jax.vmap(_op_1d)(y2)
+                return out2.reshape(orig_batch + (out2.shape[-1],))
+        return sc_fn(y)
+
+    return _call
+
+
 class CompiledBasisPlan:
     """Algebraic Invariant-Ring + Adaptive Star-Chord/Pallas/XLA/SIMD-Scan Execution Engine."""
 
     _STAR_CHORD_MIN_MONOS: int = 20_000
     _PURE_LAX_STAR_CHORD_MIN_MONOS: int = 1_024
-    _GPU_STAR_CHORD_MIN_BATCH: int = 64
+    _GPU_STAR_CHORD_MIN_BATCH: int = 8
+    _CPU_CACHE_BUDGET_BYTES: int = 20 * 1024 * 1024
 
     def __init__(
         self,
@@ -313,7 +420,16 @@ class CompiledBasisPlan:
                 fn = PallasOrbitEvaluator(exps_u8, orb_lens, max_d, num_dist, dtype)
                 return "pallas", fn, None, (exps_u8, orb_lens, max_d, m_tot)
             if m_tot > 8192 or (m_tot * n_orb > 200_000):
-                fn = build_cpu_chunked_scan_irred(exps_u8, orb_lens, max_d, dtype)
+                cpu_sparse = (num_dist > 8 * max_d) if self.platform == "cpu" else None
+                cpu_tile_b = 32 if (self.platform == "cpu" and cpu_sparse) else 0
+                fn = build_cpu_chunked_scan_irred(
+                    exps_u8,
+                    orb_lens,
+                    max_d,
+                    dtype,
+                    sparse_bwd=cpu_sparse,
+                    cpu_tile_b=cpu_tile_b,
+                )
                 return "cpu_scan", fn, None, (exps_u8, orb_lens, max_d, m_tot)
             fn = build_xla_scatter_free_irred(exps_u8, orb_lens, max_d, dtype)
             return "xla", fn, fn, None
@@ -339,6 +455,15 @@ class CompiledBasisPlan:
             self._sc_slots_j = jnp.asarray(sc_plan.sc_slots, dtype=jnp.int32)
             self.chosen_irred_backend = "star_chord"
             self._eval_irred_pure_fn_cache = sc_plan.eval_fn
+            sc_runtime_fn = (
+                _build_gpu_vram_tiled_sc(
+                    sc_plan.eval_fn,
+                    sc_plan.peak_elems_per_frame,
+                    self._gpu_vram_bytes,
+                )
+                if self.platform == "gpu"
+                else sc_plan.eval_fn
+            )
             if (
                 self.platform == "gpu"
                 and _pallas_triton_supported(
@@ -355,12 +480,12 @@ class CompiledBasisPlan:
                 )
                 self._sc_gpu_pallas_small = pallas_small
                 self.eval_irred_fn = _build_gpu_adaptive_star_chord(
-                    sc_plan.eval_fn,
+                    sc_runtime_fn,
                     pallas_small,
                     min_sc_batch=int(self._GPU_STAR_CHORD_MIN_BATCH),
                 )
             else:
-                self.eval_irred_fn = sc_plan.eval_fn
+                self.eval_irred_fn = sc_runtime_fn
         elif (
             sc_plan is not None
             and sc_plan.n_rem > 0
@@ -380,17 +505,24 @@ class CompiledBasisPlan:
             self._sc_rem_pure_fn = rem_pure_fn
             stitch_j = jnp.asarray(sc_plan.stitch_perm, dtype=jnp.int32)
             sc_fn = sc_plan.eval_fn
+            sc_runtime_fn = (
+                _build_gpu_vram_tiled_sc(
+                    sc_fn, sc_plan.peak_elems_per_frame, self._gpu_vram_bytes
+                )
+                if self.platform == "gpu"
+                else sc_fn
+            )
 
-            def _stitch(fn_rem):
+            def _stitch(fn_sc, fn_rem):
                 def _eval(y):
-                    return jnp.concatenate([sc_fn(y), fn_rem(y)], axis=-1)[..., stitch_j]
+                    return jnp.concatenate([fn_sc(y), fn_rem(y)], axis=-1)[..., stitch_j]
 
                 return _eval
 
             self.chosen_irred_backend = f"star_chord+{rem_backend}"
-            self.eval_irred_fn = _stitch(rem_fn)
+            self.eval_irred_fn = _stitch(sc_runtime_fn, rem_fn)
             if rem_pure_fn is not None:
-                self._eval_irred_pure_fn_cache = self.eval_irred_fn
+                self._eval_irred_pure_fn_cache = _stitch(sc_fn, rem_pure_fn)
             else:
                 self._irr_pure_build_args = (rem_backend, rem_pure_args, sc_fn, stitch_j)
         else:
@@ -458,6 +590,7 @@ class CompiledBasisPlan:
         self.S_inc = jnp.asarray(s_inc, dtype=dtype)
 
         self.platform = jax.devices()[0].platform
+        self._gpu_vram_bytes = _query_gpu_vram_bytes() if self.platform == "gpu" else 0
         self._cpu_flat_desc_fn: Optional[Callable[[jax.Array], jax.Array]] = None
         self._cpu_1wave_E_u8: Optional[jax.Array] = None
         self._cpu_1wave_seg: Optional[jax.Array] = None
@@ -976,6 +1109,60 @@ class CompiledBasisPlan:
                 )
         return self._cpu_flat_desc_fn
 
+    def _est_bytes_per_frame(self, dt: Any, *, is_ef: bool) -> int:
+        """Estimate per-frame working-set bytes for cache (CPU) / VRAM (GPU) batch tiling."""
+        itemsize = jnp.dtype(dt).itemsize
+        sc = self.star_chord_plan
+        if sc is not None:
+            # Star-Chord forward ~1.5x primary (N,N) tensors; E+F reverse-mode ~3-4x.
+            mult = 4 if (is_ef and self.platform == "cpu") else (3 if is_ef else 2)
+            elems = sc.peak_elems_per_frame * mult
+            rem_m = self.m_irr_total - self.m_sc_saved
+            if rem_m > 0:
+                elems += min(rem_m, 4096) * max(1, int(self.basis_info.max_degree)) * 2
+            return int(elems * itemsize)
+        if self.chosen_irred_backend == "cpu_scan":
+            m_irr = self.m_irr_total
+            n_irr = self.n_irr_orbits
+            if (
+                0 < m_irr <= 200_000
+                and self.num_dist <= 32
+                and n_irr > 0
+                and m_irr <= 2 * n_irr
+            ):
+                # use_logexp materializes (B, m_irr) monomials + output + AD copies.
+                return int(m_irr * (4 if is_ef else 2) * itemsize)
+            chunk = min(m_irr, 4096) if m_irr > 6144 else m_irr
+            md = max(1, int(self.basis_info.max_degree))
+            return int((chunk * (md + 2) + self.raw_num_poly * 2) * itemsize)
+        return int((self.raw_num_poly * 4 + self.num_dist * 4) * itemsize)
+
+    def _choose_batch_tile(self, batch_size: int, dt: Any, *, is_ef: bool) -> int:
+        """Choose a batch tile size (0 = untiled) for CPU L3 residency or GPU VRAM safety."""
+        if not isinstance(batch_size, int) or batch_size <= 32:
+            return 0
+        if self.platform == "cpu":
+            if self.chosen_irred_backend == "xla":
+                return 0
+            bpf = self._est_bytes_per_frame(dt, is_ef=is_ef)
+            budget = int(self._CPU_CACHE_BUDGET_BYTES)
+            if batch_size * bpf <= budget:
+                return 0
+            for cand in (64, 32, 16, 8):
+                if cand < batch_size and cand * bpf <= budget:
+                    return cand
+            return 8 if batch_size > 8 else 0
+        if self.platform == "gpu" and self._gpu_vram_bytes > 0 and batch_size > 256:
+            bpf = self._est_bytes_per_frame(dt, is_ef=is_ef)
+            if batch_size * bpf <= int(0.42 * self._gpu_vram_bytes):
+                return 0
+            target = int(0.25 * self._gpu_vram_bytes)
+            for cand in (2048, 1024, 512, 256, 128):
+                if cand < batch_size and cand * bpf <= target:
+                    return cand
+            return 128 if batch_size > 128 else 0
+        return 0
+
     def __call__(self, xyz: jax.Array) -> jax.Array:
         if (
             self.platform == "cpu"
@@ -988,11 +1175,19 @@ class CompiledBasisPlan:
             if self._ring_desc_is_more_expensive_than_flat():
                 # Bare descriptor evaluation only: the NN readout keeps its folded ring.
                 return self._get_cpu_flat_desc_fn()(self.coords_to_y(xyz))
-        if (
-            not self._should_use_gpu_1wave_desc(1)
-            or is_export_or_symbolic_tracing(xyz)
-            or has_ad_tracer(xyz)
-        ):
+        if is_export_or_symbolic_tracing(xyz) or has_ad_tracer(xyz):
+            return self.eval_y(self.coords_to_y(xyz))
+        if xyz.ndim == 3 and isinstance(xyz.shape[0], int):
+            B = int(xyz.shape[0])
+            if self._should_use_gpu_1wave_desc(B):
+                return self._eval_p_from_u_1wave(self._coords_to_u(xyz))
+            tile = self._choose_batch_tile(B, xyz.dtype, is_ef=False)
+            if tile > 0:
+                return _tile_batch_scan(
+                    lambda xb: self.eval_y(self.coords_to_y(xb)), xyz, tile
+                )
+            return self.eval_y(self.coords_to_y(xyz))
+        if self.platform != "cpu" and not self._should_use_gpu_1wave_desc(1) and self._gpu_vram_bytes <= 0:
             return self.eval_y(self.coords_to_y(xyz))
 
         @custom_batching.custom_vmap
@@ -1011,6 +1206,15 @@ class CompiledBasisPlan:
                 and self._should_use_gpu_1wave_desc(axis_size)
             ):
                 return self._eval_p_from_u_1wave(self._coords_to_u(xb)), True
+            if isinstance(axis_size, int) and not has_ad_tracer(xb):
+                tile = self._choose_batch_tile(axis_size, xb.dtype, is_ef=False)
+                if tile > 0:
+                    return (
+                        _tile_batch_scan(
+                            lambda xt: self.eval_y(self.coords_to_y(xt)), xb, tile
+                        ),
+                        True,
+                    )
             return self.eval_y(self.coords_to_y(xb)), True
 
         return _desc_1d(xyz)
@@ -1051,12 +1255,7 @@ class CompiledBasisPlan:
                         )
                     A_irr = A_run[self.n_deg0 + self.n_deg1 :]
                     A_sc = A_irr if sc.n_rem == 0 else A_irr[self._sc_slots_j]
-                    w_sc = (
-                        sc.readout_w.astype(dt)
-                        if sc.readout_w.dtype != dt
-                        else sc.readout_w
-                    )
-                    W_sc_eff = _mm_hi(w_sc, A_sc)
+                    W_sc_eff = sc.fold_readout(A_sc)
                     A_rem = None if sc.n_rem == 0 else A_irr[self._rem_slots_j]
                     return ("sc_folded", c0, A_y1, W_sc_eff, A_rem, A_raw)
             return ("direct", A_raw)
@@ -1084,16 +1283,17 @@ class CompiledBasisPlan:
     def readout_from_y_prepared(
         self, y: jax.Array, prepared, pure_lax: bool = False
     ) -> jax.Array:
+        use_pure = pure_lax or has_jvp_tracer(y)
         dt = y.dtype
         tag = prepared[0]
         if tag == "direct":
             a_raw = prepared[1]
             a_cast = a_raw.astype(dt) if a_raw.dtype != dt else a_raw
-            return _mm_hi(self.eval_y(y, pure_lax=pure_lax), a_cast)
+            return _mm_hi(self.eval_y(y, pure_lax=use_pure), a_cast)
         if tag == "sc_folded":
             _, c0, A_y1, W_sc_eff, A_rem, A_raw = prepared
             if (
-                not pure_lax
+                not use_pure
                 and self._sc_gpu_pallas_small is not None
                 and not is_export_or_symbolic_tracing(y)
                 and (
@@ -1111,7 +1311,7 @@ class CompiledBasisPlan:
             w_eff = W_sc_eff.astype(dt) if W_sc_eff.dtype != dt else W_sc_eff
             out = _mm_hi(feat, w_eff)
             if A_rem is not None:
-                if pure_lax:
+                if use_pure:
                     if self._sc_rem_pure_fn is None or (
                         self._eval_irred_pure_fn_cache is None
                         and self._irr_pure_build_args is not None
@@ -1131,7 +1331,7 @@ class CompiledBasisPlan:
         _, A_pre, A_prod_top = prepared
         a_pre = A_pre.astype(dt) if A_pre.dtype != dt else A_pre
         a_top = A_prod_top.astype(dt) if A_prod_top.dtype != dt else A_prod_top
-        p_run, top_info, _ = self._eval_core(y, pure_lax=pure_lax)
+        p_run, top_info, _ = self._eval_core(y, pure_lax=use_pure)
         return _mm_hi(p_run, a_pre) + _mm_hi(top_info[0], a_top)
 
     # ------------------------------------------------------------------
@@ -1182,8 +1382,46 @@ class CompiledBasisPlan:
                     precision=jax.lax.Precision.HIGHEST,
                 )
             return _mm_hi(jnp.exp(_mm_hi(E, u.T)).T, c_flat)
-        prep = self.prepare_readout_weights(coeffs)
-        return self.readout_from_y_prepared(self.coords_to_y(xyz), prep)
+        if is_export_or_symbolic_tracing(xyz) or has_ad_tracer(xyz, coeffs):
+            prep = self.prepare_readout_weights(coeffs)
+            return self.readout_from_y_prepared(self.coords_to_y(xyz), prep)
+        if xyz.ndim == 3 and isinstance(xyz.shape[0], int):
+            prep = self.prepare_readout_weights(coeffs)
+            tile = self._choose_batch_tile(int(xyz.shape[0]), xyz.dtype, is_ef=False)
+            if tile > 0:
+                return _tile_batch_scan(
+                    lambda xt: self.readout_from_y_prepared(self.coords_to_y(xt), prep),
+                    xyz,
+                    tile,
+                )
+            return self.readout_from_y_prepared(self.coords_to_y(xyz), prep)
+
+        @custom_batching.custom_vmap
+        def _lin_e_1d(x1: jax.Array) -> jax.Array:
+            prep = self.prepare_readout_weights(coeffs)
+            return self.readout_from_y_prepared(self.coords_to_y(x1), prep)
+
+        @_lin_e_1d.def_vmap
+        def _lin_e_vmap(axis_size, in_b, xb):
+            if not in_b[0]:
+                return _lin_e_1d(xb), False
+            prep = self.prepare_readout_weights(coeffs)
+            if isinstance(axis_size, int) and not has_ad_tracer(xb):
+                tile = self._choose_batch_tile(axis_size, xb.dtype, is_ef=False)
+                if tile > 0:
+                    return (
+                        _tile_batch_scan(
+                            lambda xt: self.readout_from_y_prepared(
+                                self.coords_to_y(xt), prep
+                            ),
+                            xb,
+                            tile,
+                        ),
+                        True,
+                    )
+            return self.readout_from_y_prepared(self.coords_to_y(xb), prep), True
+
+        return _lin_e_1d(xyz)
 
     def linear_energy_and_forces(
         self, xyz: jax.Array, coeffs: jax.Array
@@ -1209,11 +1447,7 @@ class CompiledBasisPlan:
                     precision=jax.lax.Precision.HIGHEST,
                 ),
             )
-        if (
-            is_export_or_symbolic_tracing(xyz)
-            or self._gpu_1wave_E_u8 is None
-            or has_ad_tracer(xyz, coeffs)
-        ):
+        if is_export_or_symbolic_tracing(xyz) or has_ad_tracer(xyz, coeffs):
             prep = self.prepare_readout_weights(coeffs)
             return self.energy_and_forces(
                 xyz, lambda yv: self.readout_from_y_prepared(yv, prep)
@@ -1266,7 +1500,15 @@ class CompiledBasisPlan:
             fn_ring = lambda x1: self.energy_and_forces(
                 x1, lambda yv: self.readout_from_y_prepared(yv, prep, pure_lax=use_sc_pure)
             )
-            v_b, f_b = jax.vmap(fn_ring)(xb)
+            tile = (
+                self._choose_batch_tile(axis_size, xb.dtype, is_ef=True)
+                if isinstance(axis_size, int)
+                else 0
+            )
+            if tile > 0:
+                v_b, f_b = _tile_batch_scan(jax.vmap(fn_ring), xb, tile)
+            else:
+                v_b, f_b = jax.vmap(fn_ring)(xb)
             return (v_b, f_b), (True, True)
 
         return _lin_ef_1d(xyz)

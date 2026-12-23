@@ -11,6 +11,7 @@ import numpy as np
 from jaxpip.descriptor import PolynomialDescriptor
 from jaxpip.descriptor._backends import (
     _mm_hi,
+    _tile_batch_scan,
     has_ad_tracer,
     is_export_or_symbolic_tracing,
 )
@@ -379,11 +380,7 @@ class PolynomialNeuralNetwork(eqx.Module):
         ):
             plan._ensure_cpu_1wave_arrays()
             return self._energy_from_u_1wave(plan._coords_to_u(xyz))
-        if (
-            is_export_or_symbolic_tracing(xyz)
-            or plan._gpu_1wave_E_u8 is None
-            or has_ad_tracer(xyz, l0_w)
-        ):
+        if is_export_or_symbolic_tracing(xyz) or has_ad_tracer(xyz, l0_w):
             pb = self._prepare_first_layer_readout(xyz.dtype)
             return self._energy_from_y_ring(plan.coords_to_y(xyz), pb)
 
@@ -396,6 +393,16 @@ class PolynomialNeuralNetwork(eqx.Module):
                 and batch_size >= int(plan._GPU_STAR_CHORD_MIN_BATCH)
             )
             pb = self._prepare_first_layer_readout(xyz.dtype)
+            if xyz.ndim == 3:
+                tile = plan._choose_batch_tile(batch_size, xyz.dtype, is_ef=False)
+                if tile > 0:
+                    return _tile_batch_scan(
+                        lambda xt: self._energy_from_y_ring(
+                            plan.coords_to_y(xt), pb, pure_lax=use_sc_pure
+                        ),
+                        xyz,
+                        tile,
+                    )
             return self._energy_from_y_ring(
                 plan.coords_to_y(xyz), pb, pure_lax=use_sc_pure
             )
@@ -421,6 +428,22 @@ class PolynomialNeuralNetwork(eqx.Module):
                 and axis_size >= int(plan._GPU_STAR_CHORD_MIN_BATCH)
             )
             pb = self._prepare_first_layer_readout(xb.dtype)
+            tile = (
+                plan._choose_batch_tile(axis_size, xb.dtype, is_ef=False)
+                if isinstance(axis_size, int)
+                else 0
+            )
+            if tile > 0:
+                return (
+                    _tile_batch_scan(
+                        lambda xt: self._energy_from_y_ring(
+                            plan.coords_to_y(xt), pb, pure_lax=use_sc_pure
+                        ),
+                        xb,
+                        tile,
+                    ),
+                    True,
+                )
             return (
                 self._energy_from_y_ring(
                     plan.coords_to_y(xb), pb, pure_lax=use_sc_pure
@@ -449,11 +472,7 @@ class PolynomialNeuralNetwork(eqx.Module):
         ):
             plan._ensure_cpu_1wave_arrays()
             return plan._energy_and_forces_from_u(xyz, self._energy_from_u_1wave)
-        if (
-            is_export_or_symbolic_tracing(xyz)
-            or plan._gpu_1wave_E_u8 is None
-            or has_ad_tracer(xyz, l0_w)
-        ):
+        if is_export_or_symbolic_tracing(xyz) or has_ad_tracer(xyz, l0_w):
             pb = self._prepare_first_layer_readout(xyz.dtype)
             return plan.energy_and_forces(
                 xyz, lambda yv: self._energy_from_y_ring(yv, pb)
@@ -490,7 +509,15 @@ class PolynomialNeuralNetwork(eqx.Module):
             fn_ring = lambda x1: plan.energy_and_forces(
                 x1, lambda yv: self._energy_from_y_ring(yv, pb, pure_lax=use_sc_pure)
             )
-            v_b, f_b = jax.vmap(fn_ring)(xb)
+            tile = (
+                plan._choose_batch_tile(axis_size, xb.dtype, is_ef=True)
+                if isinstance(axis_size, int)
+                else 0
+            )
+            if tile > 0:
+                v_b, f_b = _tile_batch_scan(jax.vmap(fn_ring), xb, tile)
+            else:
+                v_b, f_b = jax.vmap(fn_ring)(xb)
             return (v_b, f_b), (True, True)
 
         return _nn_ef_1d(xyz)

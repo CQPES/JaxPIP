@@ -40,15 +40,17 @@ def has_ad_tracer(*arrays: Any) -> bool:
 
 
 def has_jvp_tracer(*arrays: Any) -> bool:
-    """Return True if any array (or nested BatchTracer payload) carries a JVPTracer."""
+    """Return True if any array (or nested Batch/Linearize tracer) carries a JVPTracer."""
     for a in arrays:
         cur = a
-        for _ in range(6):
+        for _ in range(10):
             tname = type(cur).__name__
             if tname == "JVPTracer":
                 return True
             if tname == "BatchTracer" and hasattr(cur, "val"):
                 cur = cur.val
+            elif hasattr(cur, "primal"):
+                cur = cur.primal
             else:
                 break
     return False
@@ -292,6 +294,64 @@ def build_pure_lax_chunked_irred(
     return eval_fn
 
 
+def _tile_batch_scan(
+    fn_batch: Callable[[jax.Array], Any],
+    xb: jax.Array,
+    tile_size: int,
+) -> Any:
+    """Evaluate ``fn_batch(xb)`` in ``tile_size`` chunks via ``lax.scan``.
+
+    Keeps per-tile intermediates bounded (CPU L3 cache residency or GPU VRAM
+    budget) while handling arbitrary non-multiple batch sizes with zero padding.
+    """
+    B = int(xb.shape[0])
+    n_full = B // tile_size
+    rem = B - n_full * tile_size
+    if n_full == 0:
+        return fn_batch(xb)
+    x_full = xb[: n_full * tile_size].reshape((n_full, tile_size) + xb.shape[1:])
+
+    def _body(_, x_tile):
+        return None, fn_batch(x_tile)
+
+    _, out_full = jax.lax.scan(_body, None, x_full)
+    out_full = jax.tree_util.tree_map(
+        lambda a: a.reshape((n_full * tile_size,) + a.shape[2:]), out_full
+    )
+    if rem == 0:
+        return out_full
+    out_rem = fn_batch(xb[n_full * tile_size :])
+    return jax.tree_util.tree_map(
+        lambda a, b: jnp.concatenate([a, b], axis=0), out_full, out_rem
+    )
+
+
+def _tile_batch_scan_2(
+    fn_batch: Callable[[jax.Array, jax.Array], jax.Array],
+    xb: jax.Array,
+    gb: jax.Array,
+    tile_size: int,
+) -> jax.Array:
+    """Two-input variant of ``_tile_batch_scan`` for batched backward passes."""
+    B = int(xb.shape[0])
+    n_full = B // tile_size
+    rem = B - n_full * tile_size
+    if n_full == 0:
+        return fn_batch(xb, gb)
+    x_full = xb[: n_full * tile_size].reshape((n_full, tile_size) + xb.shape[1:])
+    g_full = gb[: n_full * tile_size].reshape((n_full, tile_size) + gb.shape[1:])
+
+    def _body(_, pair):
+        return None, fn_batch(pair[0], pair[1])
+
+    _, out_full = jax.lax.scan(_body, None, (x_full, g_full))
+    out_full = out_full.reshape((n_full * tile_size,) + out_full.shape[2:])
+    if rem == 0:
+        return out_full
+    out_rem = fn_batch(xb[n_full * tile_size :], gb[n_full * tile_size :])
+    return jnp.concatenate([out_full, out_rem], axis=0)
+
+
 def build_cpu_chunked_scan_irred(
     exps_u8: np.ndarray,
     orb_lens: np.ndarray,
@@ -299,6 +359,7 @@ def build_cpu_chunked_scan_irred(
     dtype: Any,
     chunk_m: int = 4096,
     sparse_bwd: Optional[bool] = None,
+    cpu_tile_b: int = 0,
 ) -> Callable[[jax.Array], jax.Array]:
     """Memory-bounded CPU evaluator for medium-to-massive irreducible bases.
 
@@ -403,9 +464,15 @@ def build_cpu_chunked_scan_irred(
         dt = y_2d.dtype
         bt = B_T_j.astype(dt) if B_T_j.dtype != dt else B_T_j
 
-        def _pos(y_in: jax.Array) -> jax.Array:
+        def _pos_chunk(y_in: jax.Array) -> jax.Array:
             safe_y = jnp.where(y_in > 0.0, y_in, jnp.ones_like(y_in))
             return jnp.exp(_mm_hi(jnp.log(safe_y), bt))
+
+        def _pos(y_in: jax.Array) -> jax.Array:
+            B = y_in.shape[0]
+            if isinstance(B, int) and B > 512 and B * m_total * jnp.dtype(dt).itemsize > 256_000_000:
+                return _tile_batch_scan(_pos_chunk, y_in, 512)
+            return _pos_chunk(y_in)
 
         return jax.lax.cond(jnp.all(y_2d > 0.0), _pos, _fwd_scan, y_2d)
 
@@ -520,32 +587,38 @@ def build_cpu_chunked_scan_irred(
             return _bwd_flat_sparse(y_2d, gp_2d)
 
         if use_sparse_bwd:
-            y_pad_T = jnp.concatenate([jnp.ones((1, B), dtype=dt), y_2d.T], axis=0)
-            gp_pad_T = jnp.concatenate([gp_2d.T, jnp.zeros((1, B), dtype=dt)], axis=0)
+            def _bwd_sparse_core(y_sub: jax.Array, gp_sub: jax.Array) -> jax.Array:
+                Bs = y_sub.shape[0]
+                y_pad_T = jnp.concatenate([jnp.ones((1, Bs), dtype=dt), y_sub.T], axis=0)
+                gp_pad_T = jnp.concatenate([gp_sub.T, jnp.zeros((1, Bs), dtype=dt)], axis=0)
 
-            def body_sparse(gy_pad_acc, item):
-                f_blk, seg_blk, v_blk = item
-                v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
-                vs = [y_pad_T[f_blk[:, c]] for c in range(max_deg)]
-                prefs = [None] * max_deg
-                prefs[0] = gp_pad_T[seg_blk] * v_cast[:, None]
-                for c in range(1, max_deg):
-                    prefs[c] = prefs[c - 1] * vs[c - 1]
-                suff = jnp.ones((chunk_m, B), dtype=dt)
-                gy_acc = gy_pad_acc
-                for c in range(max_deg - 1, -1, -1):
-                    contrib = prefs[c] * suff
-                    gy_acc = gy_acc + jax.ops.segment_sum(
-                        contrib, f_blk[:, c], num_segments=num_dist + 1
-                    )
-                    suff = suff * vs[c]
-                return gy_acc, None
+                def body_sparse(gy_pad_acc, item):
+                    f_blk, seg_blk, v_blk = item
+                    v_cast = v_blk.astype(dt) if v_blk.dtype != dt else v_blk
+                    vs = [y_pad_T[f_blk[:, c]] for c in range(max_deg)]
+                    prefs = [None] * max_deg
+                    prefs[0] = gp_pad_T[seg_blk] * v_cast[:, None]
+                    for c in range(1, max_deg):
+                        prefs[c] = prefs[c - 1] * vs[c - 1]
+                    suff = jnp.ones((chunk_m, Bs), dtype=dt)
+                    gy_acc = gy_pad_acc
+                    for c in range(max_deg - 1, -1, -1):
+                        contrib = prefs[c] * suff
+                        gy_acc = gy_acc + jax.ops.segment_sum(
+                            contrib, f_blk[:, c], num_segments=num_dist + 1
+                        )
+                        suff = suff * vs[c]
+                    return gy_acc, None
 
-            gy0_pad = jnp.zeros((num_dist + 1, B), dtype=dt)
-            gy_pad, _ = jax.lax.scan(
-                body_sparse, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
-            )
-            return gy_pad[1:].T
+                gy0_pad = jnp.zeros((num_dist + 1, Bs), dtype=dt)
+                gy_pad, _ = jax.lax.scan(
+                    body_sparse, gy0_pad, (fac_chunks, seg_chunks, val_chunks)
+                )
+                return gy_pad[1:].T
+
+            if cpu_tile_b > 0 and isinstance(B, int) and B > cpu_tile_b:
+                return _tile_batch_scan_2(_bwd_sparse_core, y_2d, gp_2d, cpu_tile_b)
+            return _bwd_sparse_core(y_2d, gp_2d)
 
         return _bwd_chunked_gemm(y_2d, gp_2d)
 
@@ -555,12 +628,35 @@ def build_cpu_chunked_scan_irred(
         dt = y_2d.dtype
         bt = B_T_j.astype(dt) if B_T_j.dtype != dt else B_T_j
 
-        def _pos(args):
-            y_in, m_in, gp_in = args
+        def _pos_chunk(y_in: jax.Array, m_in: jax.Array, gp_in: jax.Array) -> jax.Array:
             safe_y = jnp.where(y_in > 0.0, y_in, jnp.ones_like(y_in))
             gp_m = gp_in if n_orb == m_total else gp_in[:, flat_seg_j]
             gm = gp_m * m_in
             return _mm_hi(gm, bt.T) / safe_y
+
+        def _pos(args):
+            y_in, m_in, gp_in = args
+            B = y_in.shape[0]
+            if isinstance(B, int) and B > 512 and B * m_total * jnp.dtype(dt).itemsize > 256_000_000:
+                tile = 512
+                n_full = B // tile
+                rem = B - n_full * tile
+                yf = y_in[: n_full * tile].reshape((n_full, tile) + y_in.shape[1:])
+                mf = m_in[: n_full * tile].reshape((n_full, tile) + m_in.shape[1:])
+                gf = gp_in[: n_full * tile].reshape((n_full, tile) + gp_in.shape[1:])
+
+                def _body(_, tup):
+                    return None, _pos_chunk(tup[0], tup[1], tup[2])
+
+                _, out_f = jax.lax.scan(_body, None, (yf, mf, gf))
+                out_f = out_f.reshape((n_full * tile,) + out_f.shape[2:])
+                if rem == 0:
+                    return out_f
+                out_r = _pos_chunk(
+                    y_in[n_full * tile :], m_in[n_full * tile :], gp_in[n_full * tile :]
+                )
+                return jnp.concatenate([out_f, out_r], axis=0)
+            return _pos_chunk(y_in, m_in, gp_in)
 
         return jax.lax.cond(
             jnp.all(y_2d > 0.0),

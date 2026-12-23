@@ -88,6 +88,7 @@ class _Consts:
 
     __slots__ = (
         "pair_idx", "p_max", "n_blocks", "m_blk", "m_blk_t", "offdiag",
+        "blk_slices", "blk_split_pts",
         "has_extended",
         # Cavity layers E1, E2, E3 -> E_pool
         "c1_s", "c1_p", "c1_blk",
@@ -105,14 +106,258 @@ class _Consts:
         "fc_a", "fc_t1", "fc_t2",
         "cav_pair_groups",
         "pmask_t", "n_mask", "p_used", "p_all_used",
+        "pmask_flat_idx", "p_used_blk", "p_blk_identity",
         # Two-sided cavity Bilinear GEMM Q_dyn @ R_dyn^T
         "n_bi_L", "n_bi_R", "bi_L_groups", "bi_r_eR", "bi_r_cv",
         "bi_used", "bi_all_used",
-        # Incremental ring product layers: list of (w_fac_for_prev, pa, pb, is_p1_for_b)
-        "ring_layers",
+        "bi_blk_plan", "bi_blk_gather",
+        # Incremental ring product layers: list of (lyr, w_prev, pa, pb)
+        "ring_layers", "ring_sparse",
         # Final linear readout
-        "w", "n_out", "n_feat_all",
+        "w", "w_sparse", "n_out", "n_feat_all",
+        "peak_elems_per_frame",
     )
+
+
+_SPARSE_MAX_ELL_WIDTH = 16
+_SPARSE_MAX_ELL2_HI_WIDTH = 128
+_SPARSE_DROP_DENSE_ELEMS = 2_000_000
+
+
+def _pack_ell_subset(mat_sub: np.ndarray, col_counts_sub: np.ndarray) -> tuple:
+    """Pack a column subset ``mat_sub`` (n_src, n_sub) into fixed-width ELLPACK."""
+    n_sub = int(mat_sub.shape[1])
+    max_col = int(col_counts_sub.max()) if n_sub > 0 else 0
+    if max_col == 0:
+        return (
+            "ell",
+            np.zeros((1, n_sub), dtype=np.int32),
+            np.zeros((1, n_sub), dtype=np.float64),
+        )
+    cols_nz, rows_nz = np.nonzero(mat_sub.T)
+    vals_nz = np.ascontiguousarray(mat_sub[rows_nz, cols_nz], dtype=np.float64)
+    ell_idx = np.zeros((max_col, n_sub), dtype=np.int32)
+    ell_val = np.zeros((max_col, n_sub), dtype=np.float64)
+    starts = np.zeros(n_sub, dtype=np.int32)
+    if n_sub > 1:
+        np.cumsum(col_counts_sub[:-1], out=starts[1:])
+    slots = np.arange(cols_nz.size, dtype=np.int32) - starts[cols_nz]
+    ell_idx[slots, cols_nz] = rows_nz.astype(np.int32)
+    ell_val[slots, cols_nz] = vals_nz
+    return ("ell", np.ascontiguousarray(ell_idx), np.ascontiguousarray(ell_val))
+
+
+def _pack_sparse_dir(mat: np.ndarray) -> tuple:
+    """Pack a 2D sparse weight matrix ``mat`` (n_src, n_dst) for ``x @ mat``.
+
+    Returns one of:
+      - ``("ell", idx_2d, val_2d)`` (single zero-atomic gather-dot)
+      - ``("ell2", lo_ell, hi_ell, inv_perm)`` (2-bucket zero-atomic gather-dot for skewed columns)
+      - ``("coo", src_idx, dst_idx, val)`` sorted by ``dst_idx`` (fallback for >64 nnz/col)
+    """
+    n_dst = int(mat.shape[1])
+    col_counts = np.count_nonzero(mat, axis=0)
+    nnz = int(col_counts.sum())
+    max_col = int(col_counts.max()) if n_dst > 0 else 0
+    if (
+        max_col > 0
+        and max_col <= _SPARSE_MAX_ELL_WIDTH
+        and (max_col <= 4 or max_col * n_dst <= 5 * nnz)
+    ):
+        return _pack_ell_subset(mat, col_counts)
+    if max_col > 0 and max_col <= _SPARSE_MAX_ELL2_HI_WIDTH and n_dst > 0:
+        best_cost = max_col * n_dst
+        best_split = None
+        for cutoff in (4, 8, 16, 32):
+            if cutoff >= max_col:
+                break
+            lo_mask = col_counts <= cutoff
+            n_lo = int(lo_mask.sum())
+            n_hi = n_dst - n_lo
+            if n_lo > 0 and n_hi > 0:
+                max_lo = int(col_counts[lo_mask].max())
+                cost = n_lo * max_lo + n_hi * max_col
+                if cost < best_cost:
+                    best_cost = cost
+                    best_split = lo_mask
+        if best_split is not None:
+            lo_cols = np.flatnonzero(best_split)
+            hi_cols = np.flatnonzero(~best_split)
+            lo_ell = _pack_ell_subset(mat[:, lo_cols], col_counts[lo_cols])
+            hi_ell = _pack_ell_subset(mat[:, hi_cols], col_counts[hi_cols])
+            order = np.concatenate([lo_cols, hi_cols])
+            inv_perm = np.empty(n_dst, dtype=np.int32)
+            inv_perm[order] = np.arange(n_dst, dtype=np.int32)
+            return ("ell2", lo_ell, hi_ell, np.ascontiguousarray(inv_perm))
+        return _pack_ell_subset(mat, col_counts)
+    cols_nz, rows_nz = np.nonzero(mat.T)
+    vals_nz = np.ascontiguousarray(mat[rows_nz, cols_nz], dtype=np.float64)
+    return (
+        "coo",
+        np.ascontiguousarray(rows_nz, dtype=np.int32),
+        np.ascontiguousarray(cols_nz, dtype=np.int32),
+        vals_nz,
+    )
+
+
+def _compile_sparse_linear(mat: np.ndarray) -> Optional[tuple]:
+    """Compile sparse dual-direction ``(fwd_spec, bwd_spec, n_in, n_out)`` for ``x @ mat``.
+
+    Returns ``None`` when ``mat`` is small or dense enough that BLAS GEMM wins.
+    """
+    n_in, n_out = int(mat.shape[0]), int(mat.shape[1])
+    if mat.size <= 256:
+        return None
+    nnz = int(np.count_nonzero(mat))
+    if nnz == 0 or nnz * 6 >= mat.size:
+        return None
+    fwd_spec = _pack_sparse_dir(mat)
+    bwd_spec = _pack_sparse_dir(mat.T)
+    return (fwd_spec, bwd_spec, n_in, n_out)
+
+
+def _eval_sparse_dir(xp, x, spec: tuple, n_out: int, dt, *, use_abs: bool = False):
+    """Evaluate ``x @ M`` (or ``x @ |M|``) using a packed ELLPACK, 2-bucket ELLPACK, or COO spec."""
+    kind = spec[0]
+    if kind == "ell":
+        _, idx, val = spec
+        v = val.astype(dt) if val.dtype != dt else val
+        if use_abs:
+            v = xp.abs(v)
+        k_width = int(idx.shape[0])
+        if k_width <= 8:
+            out = x[..., idx[0]] * v[0]
+            for k in range(1, k_width):
+                out = out + x[..., idx[k]] * v[k]
+            return out
+        out = xp.sum(x[..., idx[:8]] * v[:8], axis=-2)
+        for k0 in range(8, k_width, 8):
+            k1 = min(k_width, k0 + 8)
+            out = out + xp.sum(x[..., idx[k0:k1]] * v[k0:k1], axis=-2)
+        return out
+    if kind == "ell2":
+        _, lo_ell, hi_ell, inv_perm = spec
+        out_lo = _eval_sparse_dir(xp, x, lo_ell, int(lo_ell[1].shape[1]), dt, use_abs=use_abs)
+        out_hi = _eval_sparse_dir(xp, x, hi_ell, int(hi_ell[1].shape[1]), dt, use_abs=use_abs)
+        return xp.concatenate([out_lo, out_hi], axis=-1)[..., inv_perm]
+    _, src, dst, val = spec
+    v = val.astype(dt) if val.dtype != dt else val
+    if use_abs:
+        v = xp.abs(v)
+    if xp is np:
+        if x.ndim == 1:
+            return np.bincount(dst, weights=x[src] * v, minlength=n_out).astype(dt)
+        shp = x.shape[:-1]
+        x2 = x.reshape((-1, x.shape[-1]))
+        out = np.empty((x2.shape[0], n_out), dtype=dt)
+        for b in range(x2.shape[0]):
+            out[b] = np.bincount(dst, weights=x2[b, src] * v, minlength=n_out)
+        return out.reshape(shp + (n_out,))
+    shp = x.shape[:-1]
+    if len(shp) == 0:
+        return jax.ops.segment_sum(
+            x[src] * v, dst, num_segments=n_out, indices_are_sorted=True
+        )
+    x_T = x.reshape((-1, x.shape[-1])).T
+    out_T = jax.ops.segment_sum(
+        x_T[src] * v[:, None], dst, num_segments=n_out, indices_are_sorted=True
+    )
+    return out_T.T.reshape(shp + (n_out,))
+
+
+def _apply_sparse_linear_jax(x: jax.Array, sp: tuple) -> jax.Array:
+    """Apply compiled sparse linear map ``x @ W`` with zero-atomic custom_vjp transpose."""
+    fwd_spec, bwd_spec, n_in, n_out = sp
+
+    if has_jvp_tracer(x) or is_export_or_symbolic_tracing(x):
+        return _eval_sparse_dir(jnp, x, fwd_spec, n_out, x.dtype)
+
+    @jax.custom_vjp
+    def _op(arr: jax.Array) -> jax.Array:
+        return _eval_sparse_dir(jnp, arr, fwd_spec, n_out, arr.dtype)
+
+    def _op_fwd(arr: jax.Array):
+        return _eval_sparse_dir(jnp, arr, fwd_spec, n_out, arr.dtype), ()
+
+    def _op_bwd(_, g: jax.Array):
+        return (_eval_sparse_dir(jnp, g, bwd_spec, n_in, g.dtype),)
+
+    _op.defvjp(_op_fwd, _op_bwd)
+    return _op(x)
+
+
+def _apply_sparse_right_spec_jax(a_mat: jax.Array, bwd_spec: tuple, n_in: int) -> jax.Array:
+    """Evaluate ``W @ a_mat`` from a single packed transpose spec."""
+    dt = a_mat.dtype
+    kind = bwd_spec[0]
+    if kind == "ell":
+        _, idx, val = bwd_spec
+        v = val.astype(dt) if val.dtype != dt else val
+        k_width = int(idx.shape[0])
+        if a_mat.ndim == 1:
+            if k_width <= 8:
+                out = a_mat[idx[0]] * v[0]
+                for k in range(1, k_width):
+                    out = out + a_mat[idx[k]] * v[k]
+                return out
+            out = jnp.sum(a_mat[idx[:8]] * v[:8], axis=0)
+            for k0 in range(8, k_width, 8):
+                k1 = min(k_width, k0 + 8)
+                out = out + jnp.sum(a_mat[idx[k0:k1]] * v[k0:k1], axis=0)
+            return out
+        if k_width <= 8:
+            out = a_mat[idx[0]] * v[0][:, None]
+            for k in range(1, k_width):
+                out = out + a_mat[idx[k]] * v[k][:, None]
+            return out
+        out = jnp.sum(a_mat[idx[:8]] * v[:8, :, None], axis=0)
+        for k0 in range(8, k_width, 8):
+            k1 = min(k_width, k0 + 8)
+            out = out + jnp.sum(a_mat[idx[k0:k1]] * v[k0:k1, :, None], axis=0)
+        return out
+    if kind == "ell2":
+        _, lo_ell, hi_ell, inv_perm = bwd_spec
+        out_lo = _apply_sparse_right_spec_jax(a_mat, lo_ell, int(lo_ell[1].shape[1]))
+        out_hi = _apply_sparse_right_spec_jax(a_mat, hi_ell, int(hi_ell[1].shape[1]))
+        return jnp.concatenate([out_lo, out_hi], axis=0)[inv_perm]
+    _, src, dst, val = bwd_spec
+    v = val.astype(dt) if val.dtype != dt else val
+    contrib = a_mat[src] * v if a_mat.ndim == 1 else a_mat[src] * v[:, None]
+    return jax.ops.segment_sum(
+        contrib, dst, num_segments=n_in, indices_are_sorted=True
+    )
+
+
+def _apply_sparse_right_jax(a_mat: jax.Array, sp: tuple) -> jax.Array:
+    """Compute ``W @ a_mat`` directly from sparse ``sp`` for 1D ``(n_out,)`` or 2D ``(n_out, H)``."""
+    _, bwd_spec, n_in, _ = sp
+    return _apply_sparse_right_spec_jax(a_mat, bwd_spec, n_in)
+
+
+def _reconstruct_dense_from_sparse(sp_np: tuple, dtype: Any) -> jax.Array:
+    """Reconstruct dense ``(n_in, n_out)`` JAX array on demand from NumPy sparse spec."""
+    fwd_spec, _, n_in, n_out = sp_np
+    w = np.zeros((n_in, n_out), dtype=np.float64)
+
+    def _fill_ell(ell_spec: tuple, col_map: np.ndarray) -> None:
+        _, idx, val = ell_spec
+        cols = np.broadcast_to(col_map[None, :], idx.shape)
+        nz = val != 0.0
+        w[idx[nz], cols[nz]] = val[nz]
+
+    kind = fwd_spec[0]
+    if kind == "ell":
+        _fill_ell(fwd_spec, np.arange(n_out, dtype=np.int32))
+    elif kind == "ell2":
+        _, lo_ell, hi_ell, inv_perm = fwd_spec
+        n_lo = int(lo_ell[1].shape[1])
+        order = np.argsort(inv_perm)
+        _fill_ell(lo_ell, order[:n_lo])
+        _fill_ell(hi_ell, order[n_lo:])
+    else:
+        _, src, dst, val = fwd_spec
+        np.add.at(w, (src, dst), val)
+    return jnp.asarray(w, dtype=dtype) if dtype is not None else jnp.asarray(w)
 
 def _compact_selector(indices: List[int], full_len: int) -> Any:
     """Return ``None`` (full range), ``slice`` (contiguous), or ``int32`` array."""
@@ -140,6 +385,26 @@ def _build_consts(
     m_blk[block_of, np.arange(n_atoms)] = 1.0
     c.m_blk = np.ascontiguousarray(m_blk)
     c.m_blk_t = np.ascontiguousarray(m_blk.T)
+    blk_slices_list: List[Tuple[int, int]] = []
+    contiguous_sorted = True
+    cursor = 0
+    for b in range(n_blocks):
+        atoms_b = np.flatnonzero(block_of == b)
+        if (
+            atoms_b.size == 0
+            or int(atoms_b[0]) != cursor
+            or not np.array_equal(atoms_b, np.arange(cursor, cursor + atoms_b.size))
+        ):
+            contiguous_sorted = False
+            break
+        blk_slices_list.append((cursor, cursor + int(atoms_b.size)))
+        cursor += int(atoms_b.size)
+    if contiguous_sorted and cursor == n_atoms:
+        c.blk_slices = tuple(blk_slices_list)
+        c.blk_split_pts = tuple(e for _, e in blk_slices_list[:-1])
+    else:
+        c.blk_slices = None
+        c.blk_split_pts = None
     c.has_extended = bool(ext_cands)
 
     slots = sorted(set(classic_cands) | set(ext_cands))
@@ -626,12 +891,24 @@ def _build_consts(
         c.cav_pair_groups = tuple(cav_pair_groups)
 
         masks = np.zeros((c.n_mask, n_atoms * n_atoms), dtype=np.float64)
+        pmask_flat = np.empty(c.n_mask, dtype=np.int32)
         for (c0, c1), mid in mask_map.items():
             masks[mid] = (m_blk[c0][:, None] * m_blk[c1][None, :]).reshape(-1)
+            pmask_flat[mid] = c0 * n_blocks + c1
         c.pmask_t = np.ascontiguousarray(masks.T)
         p_used = np.flatnonzero(used_p_mask).astype(np.int32)
         c.p_used = p_used
         c.p_all_used = bool(p_used.size == n_pair_rows)
+        c.pmask_flat_idx = pmask_flat
+        p_used_blk = (p_used // c.n_mask) * (n_blocks * n_blocks) + pmask_flat[
+            p_used % c.n_mask
+        ]
+        c.p_used_blk = np.ascontiguousarray(p_used_blk, dtype=np.int32)
+        c.p_blk_identity = bool(
+            c.p_all_used
+            and c.n_mask == n_blocks * n_blocks
+            and np.array_equal(pmask_flat, np.arange(n_blocks * n_blocks, dtype=np.int32))
+        )
         p_compact = np.full(n_pair_rows, -1, dtype=np.int32)
         p_compact[p_used] = np.arange(p_used.size, dtype=np.int32)
         n_p_feat = int(p_used.size)
@@ -643,6 +920,9 @@ def _build_consts(
         c.pmask_t = None
         c.p_used = None
         c.p_all_used = True
+        c.pmask_flat_idx = None
+        c.p_used_blk = None
+        c.p_blk_identity = False
         p_compact = np.zeros(0, dtype=np.int32)
         n_p_feat = 0
 
@@ -657,6 +937,59 @@ def _build_consts(
     )
     c.bi_used = bi_used if bi_used.size else None
     c.bi_all_used = bool(bi_used.size == n_bi_L * n_bi_R)
+
+    if n_bi_L > 0 and c.blk_slices is not None and n_blocks > 1:
+        # Group Q_dyn rows strictly by c_u and R_dyn rows by c_v so each (c_u, c_v)
+        # sub-GEMM contracts ONLY the nonzero (M_{c_u} * M_{c_v}) block (up to 9x fewer FLOPs).
+        bi_L_by_cu_sig: Dict[int, Dict[Tuple[bool, int], List[tuple]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for lk in bi_L_list:
+            bi_L_by_cu_sig[lk[0]][(lk[1] > 0, len(lk[2]))].append(lk)
+        bi_R_by_cv: Dict[int, List[tuple]] = defaultdict(list)
+        for rk in bi_R_list:
+            bi_R_by_cv[rk[0]].append(rk)
+        active_cu_cv = {(lk[0], rk[0]) for lk, rk in bi_pair_set}
+
+        cu_entries = []
+        r_entries: Dict[int, Tuple[np.ndarray, List[int]]] = {}
+        for c_v, rks in sorted(bi_R_by_cv.items()):
+            r_entries[c_v] = (
+                np.array([rk[1] for rk in rks], dtype=np.int32),
+                [bi_R_map[rk] for rk in rks],
+            )
+        flat_pos: Dict[int, int] = {}
+        out_cursor = 0
+        for c_u in sorted(bi_L_by_cu_sig):
+            sig_dict = bi_L_by_cu_sig[c_u]
+            sub_groups = []
+            l_orig_ids: List[int] = []
+            for sig in sorted(sig_dict):
+                has_edge, n_wings = sig
+                grp = sig_dict[sig]
+                g_a = np.array([k[1] - 1 for k in grp], dtype=np.int32) if has_edge else None
+                g_ts = tuple(
+                    np.array([k[2][r] for k in grp], dtype=np.int32) for r in range(n_wings)
+                )
+                g_eL = np.array([k[3] for k in grp], dtype=np.int32)
+                sub_groups.append((has_edge, n_wings, g_a, g_ts, g_eL))
+                l_orig_ids.extend(bi_L_map[k] for k in grp)
+            cv_targets = []
+            for c_v in sorted(r_entries):
+                if (c_u, c_v) not in active_cu_cv:
+                    continue
+                r_eR_cv, r_orig_ids = r_entries[c_v]
+                cv_targets.append((c_v, r_eR_cv, len(r_orig_ids)))
+                for li in l_orig_ids:
+                    for ri in r_orig_ids:
+                        flat_pos[li * n_bi_R + ri] = out_cursor
+                        out_cursor += 1
+            cu_entries.append((c_u, len(l_orig_ids), tuple(sub_groups), tuple(cv_targets)))
+        c.bi_blk_plan = tuple(cu_entries)
+        c.bi_blk_gather = np.array([flat_pos[fid] for fid in bi_flat], dtype=np.int32)
+    else:
+        c.bi_blk_plan = None
+        c.bi_blk_gather = None
 
     n_conn_feat = n_h_feat + n_p_feat + n_bi_feat
 
@@ -726,6 +1059,7 @@ def _build_consts(
                 cur_feat_len += 1
 
     c.ring_layers = tuple(ring_layers)
+    c.ring_sparse = tuple(_compile_sparse_linear(wp) for _, wp, _, _ in ring_layers)
     c.n_feat_all = cur_feat_len
 
     # 5. Assemble final unified linear readout W of shape (cur_feat_len, n_out).
@@ -750,6 +1084,15 @@ def _build_consts(
             w[sym_to_feat_idx[sym], col] += wt * inv_aut
 
     c.w = np.ascontiguousarray(w)
+    c.w_sparse = _compile_sparse_linear(c.w)
+    n2 = n_atoms * n_atoms
+    c.peak_elems_per_frame = int(
+        (c.p_max + c.k_t + c.n_cav_pool + c.n_pair) * n2
+        + (c.n_bi_L * n2) // max(1, n_blocks)
+        + c.n_hub * n_atoms
+        + c.n_feat_all * 2
+        + c.n_out
+    )
     return c
 
 
@@ -769,6 +1112,7 @@ def _forward_features(
     active_mm_fn=None,
     avoid_slice: bool = False,
     track_bounds: bool = False,
+    is_gpu: bool = False,
 ):
     """Evaluate all compiled contraction features ``(..., n_feat_all)``.
 
@@ -789,16 +1133,33 @@ def _forward_features(
     m_blk = c.m_blk.astype(dt) if c.m_blk.dtype != dt else c.m_blk
     t_mm = active_mm_fn if active_mm_fn is not None else mm_fn
 
+    # On GPU in FP32 (63+ TFLOP/s SGEMM), 2-block dense m_blk_t/pmask_t SGEMM beats
+    # launching separate split+reduce kernels; in FP64, on CPU, and for >=3 blocks,
+    # block-split zero-elimination wins across the board.
+    use_blk_split = (
+        (not avoid_slice)
+        and (c.blk_split_pts is not None)
+        and not (is_gpu and xp is jnp and dt == jnp.float32 and c.n_blocks <= 2)
+    )
     need_S = (
         bool(c.n_hub)
         or (c.fb_a is not None)
         or (c.c1_s is not None)
     )
     if need_S:
-        S = _mm(xp, Yp.reshape((-1, n_atoms)), m_blk_t, prec, mm_fn).reshape(
-            shp + (c.p_max, n_atoms, c.n_blocks)
-        )
-        S_flat = xp.moveaxis(S, -1, -2).reshape(shp + (c.p_max * c.n_blocks, n_atoms))
+        if use_blk_split:
+            if c.n_blocks == 1:
+                S_flat = xp.sum(Yp, axis=-1)
+            else:
+                s_chunks = xp.split(Yp, c.blk_split_pts, axis=-1)
+                S_flat = xp.stack(
+                    [xp.sum(ch, axis=-1) for ch in s_chunks], axis=-2
+                ).reshape(shp + (c.p_max * c.n_blocks, n_atoms))
+        else:
+            S = _mm(xp, Yp.reshape((-1, n_atoms)), m_blk_t, prec, mm_fn).reshape(
+                shp + (c.p_max, n_atoms, c.n_blocks)
+            )
+            S_flat = xp.moveaxis(S, -1, -2).reshape(shp + (c.p_max * c.n_blocks, n_atoms))
 
     # Build directed cavity star matrices E_pool = [E1, E2_cross, E2_same, E3...]
     E_pool = None
@@ -855,9 +1216,18 @@ def _forward_features(
         H = S_ext[..., c.hub_cols[0], :]
         for col in c.hub_cols[1:]:
             H = H * S_ext[..., col, :]
-        h_feat = _mm(xp, H.reshape((-1, n_atoms)), m_blk_t, prec, mm_fn).reshape(
-            shp + (c.n_hub * c.n_blocks,)
-        )
+        if use_blk_split:
+            if c.n_blocks == 1:
+                h_feat = xp.sum(H, axis=-1)
+            else:
+                h_chunks = xp.split(H, c.blk_split_pts, axis=-1)
+                h_feat = xp.stack(
+                    [xp.sum(ch, axis=-1) for ch in h_chunks], axis=-1
+                ).reshape(shp + (c.n_hub * c.n_blocks,))
+        else:
+            h_feat = _mm(xp, H.reshape((-1, n_atoms)), m_blk_t, prec, mm_fn).reshape(
+                shp + (c.n_hub * c.n_blocks,)
+            )
         feats.append(h_feat if c.h_all_used else h_feat[..., c.h_used])
 
     T = None
@@ -949,54 +1319,108 @@ def _forward_features(
                 p_parts.append(M)
 
         terms = p_parts[0] if len(p_parts) == 1 else xp.concatenate(p_parts, axis=-3)
-        pmask_t = c.pmask_t.astype(dt) if c.pmask_t.dtype != dt else c.pmask_t
-        G = _mm(
-            xp, terms.reshape((-1, n_atoms * n_atoms)), pmask_t, prec, mm_fn
-        ).reshape(shp + (c.n_pair * c.n_mask,))
-        feats.append(G if c.p_all_used else G[..., c.p_used])
+        if use_blk_split:
+            if c.n_blocks == 1:
+                G_blk = xp.sum(terms, axis=(-2, -1))
+            else:
+                col_chunks = xp.split(terms, c.blk_split_pts, axis=-1)
+                row_blk = xp.stack([xp.sum(ch, axis=-1) for ch in col_chunks], axis=-1)
+                row_chunks = xp.split(row_blk, c.blk_split_pts, axis=-2)
+                G_blk = xp.stack(
+                    [xp.sum(ch, axis=-2) for ch in row_chunks], axis=-2
+                ).reshape(shp + (c.n_pair * c.n_blocks * c.n_blocks,))
+            feats.append(G_blk if c.p_blk_identity else G_blk[..., c.p_used_blk])
+        else:
+            pmask_t = c.pmask_t.astype(dt) if c.pmask_t.dtype != dt else c.pmask_t
+            G = _mm(
+                xp, terms.reshape((-1, n_atoms * n_atoms)), pmask_t, prec, mm_fn
+            ).reshape(shp + (c.n_pair * c.n_mask,))
+            feats.append(G if c.p_all_used else G[..., c.p_used])
 
     if c.n_bi_L:
-        # Two-sided cavity pairs: one dense bilinear GEMM Q_dyn @ R_dyn^T replaces
-        # per-symbol (B, N, N) materialization.  Q rows carry the edge/wings and
-        # the simpler cavity E_L (row mask on u); R rows carry the richer cavity
-        # E_R transposed (column mask on v) and are independent of w_uv and T.
+        # Two-sided cavity pairs: block-partitioned bilinear GEMMs Q_cu @ R_cv^T
+        # skip all (n_blocks^2 - 1)/n_blocks^2 zero-masked atom pairs; export/non-contiguous
+        # falls back to a single dense GEMM Q_dyn @ R_dyn^T.
         offdiag = (
             c.offdiag.astype(dt)
             if (c.offdiag is not None and c.offdiag.dtype != dt)
             else c.offdiag
         )
-        q_parts = []
-        for has_edge, n_wings, g_a, g_ts, g_eL, g_cu in c.bi_L_groups:
-            if has_edge:
-                M = (
-                    Yp[..., g_a, :, :]
-                    * E_pool[..., g_eL, :, :]
-                    * m_blk[g_cu][:, :, None]
-                )
-                for ti in g_ts:
-                    M = M * T[..., ti, :, :]
-            else:
-                M = (
-                    T[..., g_ts[0], :, :]
-                    * offdiag
-                    * E_pool[..., g_eL, :, :]
-                    * m_blk[g_cu][:, :, None]
-                )
-                for ti in g_ts[1:]:
-                    M = M * T[..., ti, :, :]
-            q_parts.append(M)
-        Q_dyn = q_parts[0] if len(q_parts) == 1 else xp.concatenate(q_parts, axis=-3)
-        R_dyn = E_pool_T[..., c.bi_r_eR, :, :] * m_blk[c.bi_r_cv][:, None, :]
-        Q_flat = Q_dyn.reshape(shp + (c.n_bi_L, n_atoms * n_atoms))
-        R_flat_t = xp.swapaxes(
-            R_dyn.reshape(shp + (c.n_bi_R, n_atoms * n_atoms)), -1, -2
-        )
-        # Both operands are dynamic traced tensors: t_mm resolves to the
-        # export-safe HIGHEST-precision matmul during symbolic ONNX tracing.
-        B_mat = _mm(xp, Q_flat, R_flat_t, prec, t_mm).reshape(
-            shp + (c.n_bi_L * c.n_bi_R,)
-        )
-        feats.append(B_mat if c.bi_all_used else B_mat[..., c.bi_used])
+        if use_blk_split and c.bi_blk_plan is not None:
+            Yp_rows = xp.split(Yp, c.blk_split_pts, axis=-2)
+            E_rows = xp.split(E_pool, c.blk_split_pts, axis=-2)
+            T_rows = xp.split(T, c.blk_split_pts, axis=-2) if T is not None else None
+            off_rows = (
+                xp.split(offdiag, c.blk_split_pts, axis=-2) if offdiag is not None else None
+            )
+            ET_row_blks = xp.split(E_pool_T, c.blk_split_pts, axis=-2)
+            ET_grid = [xp.split(rb, c.blk_split_pts, axis=-1) for rb in ET_row_blks]
+            b_parts = []
+            for c_u, n_l_cu, sub_groups, cv_targets in c.bi_blk_plan:
+                q_sub = []
+                for has_edge, _, g_a, g_ts, g_eL in sub_groups:
+                    if has_edge:
+                        M = Yp_rows[c_u][..., g_a, :, :] * E_rows[c_u][..., g_eL, :, :]
+                        for ti in g_ts:
+                            M = M * T_rows[c_u][..., ti, :, :]
+                    else:
+                        M = (
+                            T_rows[c_u][..., g_ts[0], :, :]
+                            * off_rows[c_u]
+                            * E_rows[c_u][..., g_eL, :, :]
+                        )
+                        for ti in g_ts[1:]:
+                            M = M * T_rows[c_u][..., ti, :, :]
+                    q_sub.append(M)
+                Q_cu = q_sub[0] if len(q_sub) == 1 else xp.concatenate(q_sub, axis=-3)
+                Q_cu_cols = xp.split(Q_cu, c.blk_split_pts, axis=-1)
+                for c_v, r_eR_cv, n_r_cv in cv_targets:
+                    q_uv = Q_cu_cols[c_v]
+                    m_uv = int(q_uv.shape[-2]) * int(q_uv.shape[-1])
+                    r_uv = ET_grid[c_u][c_v][..., r_eR_cv, :, :]
+                    b_uv = _mm(
+                        xp,
+                        q_uv.reshape(shp + (n_l_cu, m_uv)),
+                        xp.swapaxes(r_uv.reshape(shp + (n_r_cv, m_uv)), -1, -2),
+                        prec,
+                        t_mm,
+                    ).reshape(shp + (n_l_cu * n_r_cv,))
+                    b_parts.append(b_uv)
+            B_all = b_parts[0] if len(b_parts) == 1 else xp.concatenate(b_parts, axis=-1)
+            feats.append(B_all[..., c.bi_blk_gather])
+        else:
+            q_parts = []
+            for has_edge, n_wings, g_a, g_ts, g_eL, g_cu in c.bi_L_groups:
+                if has_edge:
+                    M = (
+                        Yp[..., g_a, :, :]
+                        * E_pool[..., g_eL, :, :]
+                        * m_blk[g_cu][:, :, None]
+                    )
+                    for ti in g_ts:
+                        M = M * T[..., ti, :, :]
+                else:
+                    M = (
+                        T[..., g_ts[0], :, :]
+                        * offdiag
+                        * E_pool[..., g_eL, :, :]
+                        * m_blk[g_cu][:, :, None]
+                    )
+                    for ti in g_ts[1:]:
+                        M = M * T[..., ti, :, :]
+                q_parts.append(M)
+            Q_dyn = q_parts[0] if len(q_parts) == 1 else xp.concatenate(q_parts, axis=-3)
+            R_dyn = E_pool_T[..., c.bi_r_eR, :, :] * m_blk[c.bi_r_cv][:, None, :]
+            Q_flat = Q_dyn.reshape(shp + (c.n_bi_L, n_atoms * n_atoms))
+            R_flat_t = xp.swapaxes(
+                R_dyn.reshape(shp + (c.n_bi_R, n_atoms * n_atoms)), -1, -2
+            )
+            # Both operands are dynamic traced tensors: t_mm resolves to the
+            # export-safe HIGHEST-precision matmul during symbolic ONNX tracing.
+            B_mat = _mm(xp, Q_flat, R_flat_t, prec, t_mm).reshape(
+                shp + (c.n_bi_L * c.n_bi_R,)
+            )
+            feats.append(B_mat if c.bi_all_used else B_mat[..., c.bi_used])
 
     feat = feats[0] if len(feats) == 1 else xp.concatenate(feats, axis=-1)
     bounds = np.abs(feat) if track_bounds else None
@@ -1004,24 +1428,41 @@ def _forward_features(
     if c.ring_layers:
         f1 = None
         f1_abs = None
-        for lyr, w_prev_raw, pa, pb in c.ring_layers:
-            w_prev = w_prev_raw.astype(dt) if w_prev_raw.dtype != dt else w_prev_raw
+        ring_sparse = c.ring_sparse if c.ring_sparse else (None,) * len(c.ring_layers)
+        for (lyr, w_prev_raw, pa, pb), sp_prev in zip(c.ring_layers, ring_sparse):
+            use_sp_prev = (sp_prev is not None) and (not avoid_slice or w_prev_raw is None)
+            if use_sp_prev:
+                if xp is np:
+                    proj = _eval_sparse_dir(np, feat, sp_prev[0], sp_prev[3], dt)
+                else:
+                    proj = _apply_sparse_linear_jax(feat, sp_prev)
+            else:
+                w_prev = w_prev_raw.astype(dt) if w_prev_raw.dtype != dt else w_prev_raw
+                proj = _mm(
+                    xp, feat.reshape((-1, feat.shape[-1])), w_prev, prec, mm_fn
+                ).reshape(shp + (w_prev.shape[1],))
             if lyr == 2:
-                f1 = _mm(xp, feat.reshape((-1, feat.shape[-1])), w_prev, prec, mm_fn).reshape(
-                    shp + (w_prev.shape[1],)
-                )
+                f1 = proj
                 prod = f1[..., pa] * f1[..., pb]
                 if track_bounds:
-                    f1_abs = np.abs(bounds) @ np.abs(w_prev)
+                    if use_sp_prev:
+                        f1_abs = _eval_sparse_dir(
+                            np, np.abs(bounds), sp_prev[0], sp_prev[3], dt, use_abs=True
+                        )
+                    else:
+                        f1_abs = np.abs(bounds) @ np.abs(w_prev)
                     prod_abs = f1_abs[..., pa] * f1_abs[..., pb]
                     bounds = np.concatenate([bounds, prod_abs], axis=-1)
             else:
-                fp = _mm(xp, feat.reshape((-1, feat.shape[-1])), w_prev, prec, mm_fn).reshape(
-                    shp + (w_prev.shape[1],)
-                )
+                fp = proj
                 prod = f1[..., pa] * fp[..., pb]
                 if track_bounds:
-                    fp_abs = np.abs(bounds) @ np.abs(w_prev)
+                    if use_sp_prev:
+                        fp_abs = _eval_sparse_dir(
+                            np, np.abs(bounds), sp_prev[0], sp_prev[3], dt, use_abs=True
+                        )
+                    else:
+                        fp_abs = np.abs(bounds) @ np.abs(w_prev)
                     prod_abs = f1_abs[..., pa] * fp_abs[..., pb]
                     bounds = np.concatenate([bounds, prod_abs], axis=-1)
             feat = xp.concatenate([feat, prod], axis=-1)
@@ -1044,6 +1485,10 @@ def _forward(
         xp, y, c, prec=prec, mm_fn=mm_fn, active_mm_fn=active_mm_fn, avoid_slice=avoid_slice
     )
     dt = y.dtype
+    if c.w_sparse is not None and (not avoid_slice or c.w is None):
+        if xp is np:
+            return _eval_sparse_dir(np, feat, c.w_sparse[0], c.n_out, dt)
+        return _apply_sparse_linear_jax(feat, c.w_sparse)
     shp = y.shape[:-1]
     w = c.w.astype(dt) if c.w.dtype != dt else c.w
     return _mm(xp, feat.reshape((-1, feat.shape[-1])), w, prec, mm_fn).reshape(
@@ -1055,15 +1500,36 @@ class StarChordPlan:
     bookkeeping needed to stitch it with a fallback evaluator or fold readout weights."""
 
     __slots__ = (
-        "eval_fn", "eval_features_fn", "readout_w", "max_abs_w",
+        "eval_fn", "eval_features_fn", "_readout_w", "_readout_w_sparse_j",
+        "_readout_w_sparse_np", "_dtype", "max_abs_w",
         "sc_slots", "rem_slots", "rem_rows", "saved_monos",
         "stitch_perm", "k_t", "p_max", "n_hub_products", "n_pair_terms",
-        "family_counts", "block_sizes", "max_verify_err",
+        "family_counts", "block_sizes", "max_verify_err", "peak_elems_per_frame",
     )
 
     def __init__(self, **kw: Any) -> None:
         for name in self.__slots__:
             setattr(self, name, kw[name])
+
+    @property
+    def readout_w(self) -> jax.Array:
+        if self._readout_w is None:
+            with jax.ensure_compile_time_eval():
+                self._readout_w = _reconstruct_dense_from_sparse(
+                    self._readout_w_sparse_np, self._dtype
+                )
+        return self._readout_w
+
+    def fold_readout(self, a_sc: jax.Array) -> jax.Array:
+        """Compute ``W_readout @ a_sc`` using sparse gather/segment-sum when available."""
+        if self._readout_w_sparse_j is not None and (
+            not is_export_or_symbolic_tracing(a_sc) or self._readout_w is None
+        ):
+            return _apply_sparse_right_jax(a_sc, self._readout_w_sparse_j)
+        dt = a_sc.dtype
+        w_sc = self.readout_w
+        w_cast = w_sc.astype(dt) if w_sc.dtype != dt else w_sc
+        return _mm_hi(w_cast, a_sc)
 
     @property
     def n_sc(self) -> int:
@@ -1164,11 +1630,17 @@ def compile_star_chord_irred(
         slots = sorted(set(classic_cands) | set(ext_cands))
         bad = []
         iter_max_err = 0.0
-        w_abs = np.abs(consts.w)
+        w_abs = None if consts.w_sparse is not None else np.abs(consts.w)
         for ti, y in enumerate(tests):
             feat, feat_abs = _forward_features(np, y, consts, track_bounds=True)
-            got = feat @ consts.w
-            abs_got = feat_abs @ w_abs
+            if consts.w_sparse is not None:
+                got = _eval_sparse_dir(np, feat, consts.w_sparse[0], consts.n_out, np.float64)
+                abs_got = _eval_sparse_dir(
+                    np, feat_abs, consts.w_sparse[0], consts.n_out, np.float64, use_abs=True
+                )
+            else:
+                got = feat @ consts.w
+                abs_got = feat_abs @ w_abs
             for col, slot in enumerate(slots):
                 ref = refs[ti][slot]
                 err = abs(float(got[col]) - ref) / max(1.0, abs(ref))
@@ -1220,8 +1692,29 @@ def compile_star_chord_irred(
         jconsts = _Consts()
         for name in _Consts.__slots__:
             val = getattr(consts, name) if hasattr(consts, name) else None
-            setattr(jconsts, name, _to_jnp(val))
+            if (
+                name == "w"
+                and consts.w_sparse is not None
+                and val is not None
+                and val.size > _SPARSE_DROP_DENSE_ELEMS
+            ):
+                setattr(jconsts, name, None)
+            elif name == "ring_layers" and val:
+                j_rings = []
+                for (lyr, wp, pa, pb), sp_p in zip(val, consts.ring_sparse):
+                    wp_j = (
+                        None
+                        if (sp_p is not None and wp is not None and wp.size > _SPARSE_DROP_DENSE_ELEMS)
+                        else _to_jnp(wp)
+                    )
+                    j_rings.append((lyr, wp_j, _to_jnp(pa), _to_jnp(pb)))
+                setattr(jconsts, name, tuple(j_rings))
+            else:
+                setattr(jconsts, name, _to_jnp(val))
         readout_w = jconsts.w
+        readout_w_sparse_j = jconsts.w_sparse
+
+    is_gpu_plat = jax.devices()[0].platform == "gpu"
 
     def eval_features_fn(y: jax.Array) -> jax.Array:
         if is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y):
@@ -1232,11 +1725,15 @@ def compile_star_chord_irred(
                 mm_fn=_mm_hi,
                 active_mm_fn=_mm_hi_export_safe,
                 avoid_slice=True,
+                is_gpu=is_gpu_plat,
             )
-        return _forward_features(jnp, y, jconsts, mm_fn=_mm_hi)
+        return _forward_features(jnp, y, jconsts, mm_fn=_mm_hi, is_gpu=is_gpu_plat)
 
     def eval_fn(y: jax.Array) -> jax.Array:
+        exporting = is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y)
         feat = eval_features_fn(y)
+        if readout_w_sparse_j is not None and (not exporting or readout_w is None):
+            return _apply_sparse_linear_jax(feat, readout_w_sparse_j)
         dt = y.dtype
         shp = y.shape[:-1]
         w = readout_w.astype(dt) if readout_w.dtype != dt else readout_w
@@ -1245,7 +1742,10 @@ def compile_star_chord_irred(
     return StarChordPlan(
         eval_fn=eval_fn,
         eval_features_fn=eval_features_fn,
-        readout_w=readout_w,
+        _readout_w=readout_w,
+        _readout_w_sparse_j=readout_w_sparse_j,
+        _readout_w_sparse_np=consts.w_sparse,
+        _dtype=dtype,
         max_abs_w=max_abs_w,
         sc_slots=sc_slots,
         rem_slots=rem_slots,
@@ -1259,4 +1759,5 @@ def compile_star_chord_irred(
         family_counts=family_counts,
         block_sizes=block_sizes,
         max_verify_err=max_err,
+        peak_elems_per_frame=int(consts.peak_elems_per_frame),
     )

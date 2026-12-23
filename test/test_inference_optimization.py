@@ -2279,3 +2279,135 @@ def test_cpu_1wave_low_sym_and_hessian_routing_parity_and_no_leaks(kernel):
         plan.basis_info = orig_bi
         plan.m_irr_total = orig_m_irr
         plan._is_cpu_low_sym_1wave = orig_is_low_sym
+
+
+def test_roofline_opt_sparse_linear_ell_and_coo_and_lazy_readout_w():
+    """ELLPACK, 2-bucket ELLPACK (ell2), and COO sparse linear ops match dense GEMM on fwd, VJP, jacfwd, and right-fold."""
+    from jaxpip.descriptor._star_chord import (
+        _apply_sparse_linear_jax,
+        _apply_sparse_right_jax,
+        _compile_sparse_linear,
+        _reconstruct_dense_from_sparse,
+    )
+
+    rng = np.random.default_rng(999)
+    # 1. Single-bucket ELLPACK case: (60, 40) with <= 3 nnz per col/row
+    w_ell = np.zeros((60, 40), dtype=np.float64)
+    for col in range(40):
+        rows = rng.choice(60, size=3, replace=False)
+        w_ell[rows, col] = rng.normal(0.0, 1.0, size=3)
+    sp_ell = _compile_sparse_linear(w_ell)
+    assert sp_ell is not None and sp_ell[0][0] == "ell"
+
+    # 2. Two-bucket ELLPACK (ell2) case: (120, 40) with skewed column (25 nnz, <= 128, exercises K>8 chunked sum)
+    w_ell2 = np.zeros((120, 40), dtype=np.float64)
+    w_ell2[:25, 0] = rng.normal(0.0, 1.0, size=25)
+    for col in range(1, 40):
+        rows = rng.choice(120, size=2, replace=False)
+        w_ell2[rows, col] = rng.normal(0.0, 1.0, size=2)
+    sp_ell2 = _compile_sparse_linear(w_ell2)
+    assert sp_ell2 is not None and sp_ell2[0][0] == "ell2"
+
+    # 3. COO fallback case: (220, 40) with one very dense column (140 nnz > 128)
+    w_coo = np.zeros((220, 40), dtype=np.float64)
+    w_coo[:140, 0] = rng.normal(0.0, 1.0, size=140)
+    for col in range(1, 40):
+        rows = rng.choice(220, size=2, replace=False)
+        w_coo[rows, col] = rng.normal(0.0, 1.0, size=2)
+    sp_coo = _compile_sparse_linear(w_coo)
+    assert sp_coo is not None and sp_coo[0][0] == "coo"
+
+    def to_j(obj):
+        if isinstance(obj, np.ndarray):
+            return jnp.asarray(obj)
+        if isinstance(obj, tuple):
+            return tuple(to_j(x) for x in obj)
+        return obj
+
+    for w_np, sp_np in [(w_ell, sp_ell), (w_ell2, sp_ell2), (w_coo, sp_coo)]:
+        sp_j = to_j(sp_np)
+        w_j = jnp.asarray(w_np)
+        x1 = jnp.asarray(rng.normal(size=(w_np.shape[0],)))
+        xb = jnp.asarray(rng.normal(size=(7, w_np.shape[0])))
+        g_out = jnp.asarray(rng.normal(size=(w_np.shape[1],)))
+        a_2d = jnp.asarray(rng.normal(size=(w_np.shape[1], 5)))
+
+        # Forward 1D & batched + vmap
+        np.testing.assert_allclose(_apply_sparse_linear_jax(x1, sp_j), x1 @ w_j, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(_apply_sparse_linear_jax(xb, sp_j), xb @ w_j, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            jax.vmap(lambda v: _apply_sparse_linear_jax(v, sp_j))(xb), xb @ w_j, rtol=1e-13, atol=1e-13
+        )
+        # VJP (grad) & jacfwd & Hessian
+        g_sp = jax.grad(lambda v: jnp.dot(_apply_sparse_linear_jax(v, sp_j), g_out))(x1)
+        g_dn = jax.grad(lambda v: jnp.dot(v @ w_j, g_out))(x1)
+        np.testing.assert_allclose(g_sp, g_dn, rtol=1e-13, atol=1e-13)
+        jf_sp = jax.jacfwd(lambda v: _apply_sparse_linear_jax(v, sp_j))(x1)
+        np.testing.assert_allclose(jf_sp, w_j.T, rtol=1e-13, atol=1e-13)
+        # Right-fold W @ a_mat (1D and 2D) + parameter gradient through right-fold
+        np.testing.assert_allclose(_apply_sparse_right_jax(g_out, sp_j), w_j @ g_out, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(_apply_sparse_right_jax(a_2d, sp_j), w_j @ a_2d, rtol=1e-13, atol=1e-13)
+        ga_sp = jax.grad(lambda a: jnp.sum(_apply_sparse_right_jax(a, sp_j) ** 2))(a_2d)
+        ga_dn = jax.grad(lambda a: jnp.sum((w_j @ a) ** 2))(a_2d)
+        np.testing.assert_allclose(ga_sp, ga_dn, rtol=1e-12, atol=1e-12)
+        # Lazy dense reconstruction
+        np.testing.assert_allclose(_reconstruct_dense_from_sparse(sp_np, jnp.float64), w_np, rtol=0, atol=0)
+
+
+def test_roofline_opt_batch_tiling_and_direct_jax_hessian(monkeypatch):
+    """CPU/GPU batch tiling matches untiled results on non-multiple batches (B=37)
+    and direct jax.hessian(lin.get_energy) cleanly unwraps LinearizeTracer(JVPTracer)."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan, _build_gpu_vram_tiled_sc
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    B_mat, seg = _block_group_flat((5, 3), _s5_s3_all_six_families_seeds())
+    desc = PolynomialDescriptor.from_flat(B_mat, seg, alpha=1.2, dtype=jnp.float64)
+    plan = desc._plan
+    assert plan.chosen_irred_backend == "star_chord"
+
+    rng = np.random.default_rng(1234)
+    xb = jnp.asarray(rng.uniform(0.9, 2.3, size=(37, 8, 3)), dtype=jnp.float64)
+    coeffs = jnp.asarray(rng.normal(0.0, 0.1, size=(desc.feature_dim,)), dtype=jnp.float64)
+    lin = PolynomialLinearModel(desc, coeffs=coeffs)
+    nn = PolynomialNeuralNetwork(desc, [8, 8], key=jax.random.PRNGKey(21))
+    nn = nn.update_scaler(jax.vmap(desc)(xb[:4]), jnp.linspace(-1.0, 1.0, 4, dtype=jnp.float64))
+
+    # Reference untiled
+    p_ref = jax.vmap(lambda x: plan.eval_y(plan.coords_to_y(x)))(xb)
+    e_ref, f_ref = jax.vmap(
+        lambda x: plan.energy_and_forces(x, lambda y: jnp.dot(plan.eval_y(y), coeffs))
+    )(xb)
+
+    # Force tight CPU cache budget so B=37 triggers 8-frame scan tiling + 5-frame tail!
+    orig_plat = plan.platform
+    orig_budget = plan._CPU_CACHE_BUDGET_BYTES
+    try:
+        plan.platform = "cpu"
+        monkeypatch.setattr(plan, "_CPU_CACHE_BUDGET_BYTES", 1024)
+        assert plan._choose_batch_tile(37, jnp.float64, is_ef=True) == 8
+        with jax.checking_leaks():
+            p_got = jax.jit(jax.vmap(lambda x: desc(x)))(xb)
+            e_got, f_got = jax.jit(jax.vmap(lambda x: lin.get_energy_and_forces(x)))(xb)
+            ne_got, nf_got = jax.jit(jax.vmap(lambda x: nn.get_energy_and_forces(x)))(xb)
+        np.testing.assert_allclose(p_got, p_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(e_got, e_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(f_got, f_ref, rtol=1e-12, atol=1e-12)
+        assert ne_got.shape == (37,) and nf_got.shape == (37, 8, 3)
+    finally:
+        plan.platform = orig_plat
+        monkeypatch.setattr(plan, "_CPU_CACHE_BUDGET_BYTES", orig_budget)
+
+    # GPU VRAM-budget tiled Star-Chord wrapper: force tiling on B=300 (non-multiple of 128)
+    y_300 = plan.coords_to_y(jnp.asarray(rng.uniform(0.9, 2.3, size=(300, 8, 3)), dtype=jnp.float64))
+    sc = plan.star_chord_plan
+    w_sc = jnp.asarray(rng.normal(size=(sc.n_sc,)), dtype=jnp.float64)
+    tiled_sc = _build_gpu_vram_tiled_sc(sc.eval_fn, peak_elems_per_frame=10_000, vram_bytes=100_000_000)
+    v_t, g_t = jax.jit(jax.vmap(jax.value_and_grad(lambda y: jnp.dot(tiled_sc(y), w_sc))))(y_300)
+    v_r, g_r = jax.jit(jax.vmap(jax.value_and_grad(lambda y: jnp.dot(sc.eval_fn(y), w_sc))))(y_300)
+    np.testing.assert_allclose(v_t, v_r, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(g_t, g_r, rtol=1e-12, atol=1e-12)
+
+    # Direct jax.hessian(lin.get_energy) matches lin.get_hessian on both star_chord and cpu_scan
+    h_direct = jax.jit(jax.hessian(lambda x: lin.get_energy(x)))(xb[0]).reshape(24, 24)
+    h_method = jax.jit(lambda x: lin.get_hessian(x))(xb[0])
+    np.testing.assert_allclose(h_direct, h_method, rtol=1e-11, atol=1e-11)

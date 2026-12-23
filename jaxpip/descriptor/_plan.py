@@ -46,9 +46,12 @@ from jaxpip.descriptor._ring import (
 )
 from jaxpip.descriptor._star_chord import (
     StarChordPlan,
+    _pair_layout,
     _star_chord_compression_is_profitable,
     _star_chord_readout_is_profitable,
+    compile_star_chord_from_reps,
     compile_star_chord_irred,
+    expand_orbit_from_rep,
 )
 from jaxpip.descriptor._validation import (
     _hash_u8_matvec,
@@ -254,6 +257,67 @@ class CompiledBasisPlan:
         plan._init_from_flat(B, orbit_len, alpha, decay_kernel, dtype, min_saved_monos)
         return plan
 
+    @classmethod
+    def from_reps(
+        cls,
+        counts: Any,
+        rep_offsets: Any,
+        rep_edges: Any,
+        rep_exps: Any,
+        orbit_lens: Any,
+        *,
+        poly_of_orbit: Any = None,
+        coeff_of_orbit: Any = None,
+        alpha: float = 1.0,
+        decay_kernel: str = "morse",
+        dtype: Any = jnp.float64,
+        remainder_policy: str = "lazy",
+        max_rem_rows: int = 2_000_000,
+    ) -> "CompiledBasisPlan":
+        """Build a zero-materialization plan directly from CSR orbit representatives.
+
+        Never allocates the global ``(N_mu, N_d)`` flat monomial matrix ``B`` for
+        orbits covered by Star-Chord; only uncovered remainder orbits (if any)
+        are handled according to ``remainder_policy``.
+
+        Arguments:
+            counts: Contiguous element block sizes ``(M_0, ..., M_{B-1})``.
+            rep_offsets: ``(n_orbits + 1,)`` CSR offsets into ``rep_edges`` / ``rep_exps``.
+            rep_edges: ``(nnz,)`` upper-triangular edge indices in ``[0, N_d)``.
+            rep_exps: ``(nnz,)`` uint8 positive exponents for each active edge.
+            orbit_lens: ``(n_orbits,)`` positive integer orbit sizes.
+            poly_of_orbit: Optional ``(n_orbits,)`` int32 mapping each orbit to an
+                output polynomial index ``0 .. P - 1`` (for multi-orbit FIs).
+            coeff_of_orbit: Optional ``(n_orbits,)`` float64 linear coefficient per
+                orbit (defaults to 1.0).
+            alpha, decay_kernel, dtype: Same as ``__init__``.
+            remainder_policy: How to handle degree >= 2 orbits not covered by
+                Star-Chord (e.g. 4-cliques K4):
+                - ``"lazy"`` (default): expand ONLY the uncovered remainder orbits
+                  up to ``max_rem_rows`` and evaluate via hybrid fallback.
+                - ``"drop_unsupported"``: drop uncovered orbits (and any multi-orbit
+                  polynomials depending on them) for pure zero-materialization speed.
+                - ``"error"``: raise ``ValueError`` if any orbit is uncovered.
+            max_rem_rows: Safety cap on total expanded remainder rows under
+                ``remainder_policy="lazy"``.
+        """
+        plan = cls.__new__(cls)
+        plan._init_from_reps(
+            counts=counts,
+            rep_offsets=rep_offsets,
+            rep_edges=rep_edges,
+            rep_exps=rep_exps,
+            orbit_lens=orbit_lens,
+            poly_of_orbit=poly_of_orbit,
+            coeff_of_orbit=coeff_of_orbit,
+            alpha=alpha,
+            decay_kernel=decay_kernel,
+            dtype=dtype,
+            remainder_policy=remainder_policy,
+            max_rem_rows=max_rem_rows,
+        )
+        return plan
+
     def _build_gpu_1wave_arrays(self) -> None:
         """Populate the compact row-major 1-wave buffers (and the tiny FP64 dtype cache)."""
         m = self.basis_info.num_flat_mono
@@ -291,6 +355,8 @@ class CompiledBasisPlan:
         """
         if self._gpu_1wave_E_u8 is not None:
             return True
+        if self.raw_flat_u8 is None:
+            return False
         m = self.basis_info.num_flat_mono
         if self.platform != "gpu" or not (400_000 < m <= 2_000_000):
             return False
@@ -377,6 +443,40 @@ class CompiledBasisPlan:
             raw_to_uniq, raw_hashes, rng_h,
         )
 
+    def _build_irred_fallback(
+        self, exps_u8: np.ndarray, orb_lens: np.ndarray, max_d: int
+    ):
+        """Select Pallas / chunked-scan / scatter-free XLA backend for dense orbits."""
+        m_tot = int(orb_lens.sum())
+        n_orb = int(orb_lens.size)
+        if (
+            self.platform == "gpu"
+            and _pallas_triton_supported(
+                self.platform,
+                has_pallas_triton=(
+                    None if _HAS_PALLAS_TRITON is _DEFAULT_HAS_PALLAS_TRITON
+                    else _HAS_PALLAS_TRITON
+                ),
+            )
+            and m_tot > 4096
+        ):
+            fn = PallasOrbitEvaluator(exps_u8, orb_lens, max_d, self.num_dist, self.dtype)
+            return "pallas", fn, None, (exps_u8, orb_lens, max_d, m_tot)
+        if m_tot > 8192 or (m_tot * n_orb > 200_000):
+            cpu_sparse = (self.num_dist > 8 * max_d) if self.platform == "cpu" else None
+            cpu_tile_b = 32 if (self.platform == "cpu" and cpu_sparse) else 0
+            fn = build_cpu_chunked_scan_irred(
+                exps_u8,
+                orb_lens,
+                max_d,
+                self.dtype,
+                sparse_bwd=cpu_sparse,
+                cpu_tile_b=cpu_tile_b,
+            )
+            return "cpu_scan", fn, None, (exps_u8, orb_lens, max_d, m_tot)
+        fn = build_xla_scatter_free_irred(exps_u8, orb_lens, max_d, self.dtype)
+        return "xla", fn, fn, None
+
     def _init_irred_backend(
         self, flat_u8, orbit_len, orb_offsets, irred_higher, num_dist, dtype
     ) -> None:
@@ -404,36 +504,7 @@ class CompiledBasisPlan:
         irr_exps_u8 = np.vstack(irr_slices)
         max_irr_deg = max(1, int(irr_exps_u8.sum(axis=1).max()))
 
-        def _build_irred_fallback(exps_u8, orb_lens, max_d):
-            m_tot = int(orb_lens.sum())
-            n_orb = int(orb_lens.size)
-            if (
-                self.platform == "gpu"
-                and _pallas_triton_supported(
-                    self.platform,
-                    has_pallas_triton=(
-                        None if _HAS_PALLAS_TRITON is _DEFAULT_HAS_PALLAS_TRITON
-                        else _HAS_PALLAS_TRITON
-                    ),
-                )
-                and m_tot > 4096
-            ):
-                fn = PallasOrbitEvaluator(exps_u8, orb_lens, max_d, num_dist, dtype)
-                return "pallas", fn, None, (exps_u8, orb_lens, max_d, m_tot)
-            if m_tot > 8192 or (m_tot * n_orb > 200_000):
-                cpu_sparse = (num_dist > 8 * max_d) if self.platform == "cpu" else None
-                cpu_tile_b = 32 if (self.platform == "cpu" and cpu_sparse) else 0
-                fn = build_cpu_chunked_scan_irred(
-                    exps_u8,
-                    orb_lens,
-                    max_d,
-                    dtype,
-                    sparse_bwd=cpu_sparse,
-                    cpu_tile_b=cpu_tile_b,
-                )
-                return "cpu_scan", fn, None, (exps_u8, orb_lens, max_d, m_tot)
-            fn = build_xla_scatter_free_irred(exps_u8, orb_lens, max_d, dtype)
-            return "xla", fn, fn, None
+        _build_irred_fallback = self._build_irred_fallback
 
         min_sc_monos = int(self._STAR_CHORD_MIN_MONOS)
         sc_plan = (
@@ -571,6 +642,11 @@ class CompiledBasisPlan:
 
         self.raw_orbit_len = raw_orbit_len
         self.raw_flat_u8 = raw_flat_u8
+        self._rep_poly_agg = None
+        self._rep_fingerprint_payload = None
+        self.counts: Optional[Tuple[int, ...]] = None
+        self.dropped_orbit_indices = np.zeros(0, dtype=np.int32)
+        self.kept_poly_indices = np.arange(raw_num_poly, dtype=np.int32)
         # Lazily computed SHA-256 of the raw basis; None until save()/from_file() asks.
         self._basis_fingerprint: Optional[str] = None
         self.basis_info = BasisInfo(
@@ -584,11 +660,14 @@ class CompiledBasisPlan:
         self.idx_i = jnp.asarray(idx_i_np, dtype=jnp.int32)
         self.idx_j = jnp.asarray(idx_j_np, dtype=jnp.int32)
 
-        s_inc = np.zeros((num_atoms, num_dist), dtype=np.float64)
-        if num_dist > 0:
-            s_inc[idx_i_np, np.arange(num_dist)] = 1.0
-            s_inc[idx_j_np, np.arange(num_dist)] = -1.0
-        self.S_inc = jnp.asarray(s_inc, dtype=dtype)
+        if num_atoms <= 64:
+            s_inc = np.zeros((num_atoms, num_dist), dtype=np.float64)
+            if num_dist > 0:
+                s_inc[idx_i_np, np.arange(num_dist)] = 1.0
+                s_inc[idx_j_np, np.arange(num_dist)] = -1.0
+            self.S_inc: Optional[jax.Array] = jnp.asarray(s_inc, dtype=dtype)
+        else:
+            self.S_inc = None
 
         self.platform = jax.devices()[0].platform
         self._gpu_vram_bytes = _query_gpu_vram_bytes() if self.platform == "gpu" else 0
@@ -731,6 +810,519 @@ class CompiledBasisPlan:
             self.raw_to_uniq_j = None
         self.run_to_uniq = jnp.asarray(running_order, dtype=jnp.int32)
 
+    def _init_from_reps(
+        self,
+        *,
+        counts: Any,
+        rep_offsets: Any,
+        rep_edges: Any,
+        rep_exps: Any,
+        orbit_lens: Any,
+        poly_of_orbit: Any,
+        coeff_of_orbit: Any,
+        alpha: float,
+        decay_kernel: str,
+        dtype: Any,
+        remainder_policy: str,
+        max_rem_rows: int,
+    ) -> None:
+        """Zero-materialization initialization directly from CSR orbit representatives."""
+        if remainder_policy not in ("lazy", "drop_unsupported", "error"):
+            raise ValueError(
+                f"remainder_policy must be 'lazy', 'drop_unsupported', or 'error', "
+                f"got {remainder_policy!r}"
+            )
+        if not isinstance(max_rem_rows, (int, np.integer)) or int(max_rem_rows) < 0:
+            raise ValueError(f"max_rem_rows must be a non-negative int, got {max_rem_rows!r}")
+        max_rem_rows = int(max_rem_rows)
+
+        alpha_val = _validate_alpha(alpha)
+        self.alpha = alpha_val
+        self.inv_neg_alpha = -1.0 / alpha_val
+        self.ln_alpha = math.log(alpha_val)
+        self.decay_kernel = decay_kernel
+        self.dtype = dtype
+
+        counts_t = tuple(int(c) for c in counts)
+        if not counts_t or any(c <= 0 for c in counts_t):
+            raise ValueError(f"counts must be non-empty positive integers, got {counts_t}")
+        num_atoms = sum(counts_t)
+        if num_atoms < 2:
+            raise ValueError(f"At least 2 atoms are required, got {num_atoms}")
+        num_dist = num_atoms * (num_atoms - 1) // 2
+        self.counts = counts_t
+        self.num_atoms = num_atoms
+        self.num_dist = num_dist
+
+        rep_offsets_arr = np.asarray(rep_offsets, dtype=np.int64)
+        rep_edges_arr = np.asarray(rep_edges, dtype=np.int32)
+        rep_exps_arr = np.asarray(rep_exps)
+        orbit_lens_arr = np.asarray(orbit_lens, dtype=np.int64)
+
+        if orbit_lens_arr.ndim != 1 or orbit_lens_arr.size == 0:
+            raise ValueError("orbit_lens must be a non-empty 1D positive integer array")
+        if int(orbit_lens_arr.min()) < 1:
+            raise ValueError("orbit_lens entries must be >= 1")
+        n_orbits = int(orbit_lens_arr.shape[0])
+
+        if rep_offsets_arr.ndim != 1 or rep_offsets_arr.shape[0] != n_orbits + 1:
+            raise ValueError(
+                f"rep_offsets must have shape ({n_orbits + 1},), got {rep_offsets_arr.shape}"
+            )
+        if int(rep_offsets_arr[0]) != 0 or bool(np.any(np.diff(rep_offsets_arr) < 0)):
+            raise ValueError("rep_offsets must start at 0 and be non-decreasing")
+        nnz = int(rep_offsets_arr[-1])
+        if rep_edges_arr.ndim != 1 or rep_edges_arr.shape[0] != nnz:
+            raise ValueError(
+                f"rep_edges must be 1D of length {nnz}, got shape={rep_edges_arr.shape}"
+            )
+        if rep_exps_arr.ndim != 1 or rep_exps_arr.shape[0] != nnz:
+            raise ValueError(
+                f"rep_exps must be 1D of length {nnz}, got shape={rep_exps_arr.shape}"
+            )
+        if rep_exps_arr.size:
+            if not np.issubdtype(rep_exps_arr.dtype, np.integer) or rep_exps_arr.dtype == np.bool_:
+                raise ValueError(f"rep_exps must be integer dtype, got {rep_exps_arr.dtype}")
+            if int(rep_exps_arr.min()) < 1 or int(rep_exps_arr.max()) > 255:
+                raise ValueError("rep_exps entries must lie in [1, 255]")
+        rep_exps_u8 = rep_exps_arr.astype(np.uint8, copy=False)
+        if rep_edges_arr.size and (
+            int(rep_edges_arr.min()) < 0 or int(rep_edges_arr.max()) >= num_dist
+        ):
+            raise ValueError(f"rep_edges entries must lie in [0, {num_dist})")
+
+        if poly_of_orbit is None:
+            poly_arr = np.arange(n_orbits, dtype=np.int32)
+            n_in_poly = n_orbits
+        else:
+            poly_arr = np.asarray(poly_of_orbit, dtype=np.int32)
+            if poly_arr.ndim != 1 or poly_arr.shape[0] != n_orbits:
+                raise ValueError(
+                    f"poly_of_orbit must have length {n_orbits}, got {poly_arr.shape}"
+                )
+            if int(poly_arr.min()) < 0:
+                raise ValueError("poly_of_orbit entries must be >= 0")
+            n_in_poly = int(poly_arr.max()) + 1
+
+        if coeff_of_orbit is None:
+            coeff_arr = np.ones(n_orbits, dtype=np.float64)
+        else:
+            coeff_arr = np.asarray(coeff_of_orbit, dtype=np.float64)
+            if coeff_arr.ndim != 1 or coeff_arr.shape[0] != n_orbits:
+                raise ValueError(
+                    f"coeff_of_orbit must have length {n_orbits}, got {coeff_arr.shape}"
+                )
+
+        # Common geometric arrays & platform state (no flat B allocated).
+        self.raw_flat_u8 = None
+        self.raw_orbit_len = None
+        self._dedup_flat_u8 = None
+        self._dedup_orbit_len = None
+        self._basis_fingerprint = None
+        self._gpu_1wave_E_u8 = None
+        self._gpu_1wave_seg = None
+        self._gpu_1wave_E_dtype = None
+        self._cpu_flat_desc_fn = None
+        self._cpu_1wave_E_u8 = None
+        self._cpu_1wave_seg = None
+        self._cpu_1wave_E_dtype = None
+        self.has_dup_orbits = False
+        self.raw_to_uniq_j = None
+        self.compiled_steps = []
+        self._ring_dense_elems = 0
+
+        idx_i_np, idx_j_np = np.triu_indices(num_atoms, k=1)
+        self.idx_i = jnp.asarray(idx_i_np, dtype=jnp.int32)
+        self.idx_j = jnp.asarray(idx_j_np, dtype=jnp.int32)
+
+        if num_atoms <= 64:
+            s_inc = np.zeros((num_atoms, num_dist), dtype=np.float64)
+            if num_dist > 0:
+                s_inc[idx_i_np, np.arange(num_dist)] = 1.0
+                s_inc[idx_j_np, np.arange(num_dist)] = -1.0
+            self.S_inc: Optional[jax.Array] = jnp.asarray(s_inc, dtype=dtype)
+        else:
+            self.S_inc = None
+
+        self.platform = jax.devices()[0].platform
+        self._gpu_vram_bytes = _query_gpu_vram_bytes() if self.platform == "gpu" else 0
+
+        tri, _ = _pair_layout(num_atoms)
+        block_of = np.repeat(np.arange(len(counts_t), dtype=np.int32), counts_t)
+
+        # Validate per-orbit edge uniqueness and partition by total degree.
+        orb_degs = np.empty(n_orbits, dtype=np.int32)
+        deg0_orbits: list[int] = []
+        deg1_orbits: list[int] = []
+        irred_higher: list[int] = []
+        for k in range(n_orbits):
+            a, b = int(rep_offsets_arr[k]), int(rep_offsets_arr[k + 1])
+            re_k = rep_edges_arr[a:b]
+            rx_k = rep_exps_u8[a:b]
+            if re_k.size > 1 and np.unique(re_k).size != re_k.size:
+                raise ValueError(f"Duplicate edge index in representative orbit {k}")
+            d = int(rx_k.sum()) if rx_k.size else 0
+            orb_degs[k] = d
+            if d == 0:
+                deg0_orbits.append(k)
+            elif d == 1:
+                deg1_orbits.append(k)
+            else:
+                irred_higher.append(k)
+
+        def _slice_csr(orb_indices: list[int]):
+            off = np.empty(len(orb_indices) + 1, dtype=np.int32)
+            off[0] = 0
+            e_parts = []
+            x_parts = []
+            lens = np.empty(len(orb_indices), dtype=np.int64)
+            for idx, k in enumerate(orb_indices):
+                a, b = int(rep_offsets_arr[k]), int(rep_offsets_arr[k + 1])
+                e_parts.append(rep_edges_arr[a:b])
+                x_parts.append(rep_exps_u8[a:b])
+                off[idx + 1] = off[idx] + (b - a)
+                lens[idx] = orbit_lens_arr[k]
+            ed = np.concatenate(e_parts) if e_parts else np.zeros(0, dtype=np.int32)
+            ex = np.concatenate(x_parts) if x_parts else np.zeros(0, dtype=np.uint8)
+            return off, ed, ex, lens
+
+        # Backend state defaults
+        self.star_chord_plan: Optional[StarChordPlan] = None
+        self.m_sc_saved = 0
+        self._sc_slots_j = None
+        self._rem_slots_j = None
+        self._sc_rem_fn = None
+        self._sc_rem_pure_fn = None
+        self._sc_gpu_pallas_small = None
+        self._eval_irred_pure_fn_cache = None
+        self._irr_pure_build_args = None
+
+        dropped_orbits_set: set[int] = set()
+        dropped_polys_set: set[int] = set()
+        kept_poly_indices = np.arange(n_in_poly, dtype=np.int32)
+
+        if not irred_higher:
+            self.has_irred_higher = False
+            self.m_irr_total = 0
+            self.n_irr_orbits = 0
+            self.chosen_irred_backend = "none"
+            self.eval_irred_fn = None
+        else:
+            irr_off, irr_ed, irr_ex, irr_lens64 = _slice_csr(irred_higher)
+            sc_plan = compile_star_chord_from_reps(
+                counts_t,
+                irr_off,
+                irr_ed,
+                irr_ex,
+                irr_lens64,
+                dtype=dtype,
+                skip_profitability_check=True,
+            )
+
+            # Determine uncovered slots
+            if sc_plan is None:
+                uncovered_slots = np.arange(len(irred_higher), dtype=np.int32)
+            else:
+                uncovered_slots = sc_plan.rem_slots
+
+            if uncovered_slots.size > 0 and remainder_policy == "error":
+                rem_rows_tot = int(irr_lens64[uncovered_slots].sum())
+                raise ValueError(
+                    f"{int(uncovered_slots.size)} orbit(s) ({rem_rows_tot:,} monomials) "
+                    f"are not covered by Star-Chord compilation; pass "
+                    f"remainder_policy='lazy' or 'drop_unsupported'."
+                )
+
+            if uncovered_slots.size > 0 and remainder_policy == "drop_unsupported":
+                dropped_orbits_set = {irred_higher[int(s)] for s in uncovered_slots.tolist()}
+                dropped_polys_set = {int(poly_arr[o]) for o in dropped_orbits_set}
+                # Any orbit belonging to a dropped multi-orbit polynomial is also dropped
+                # so every surviving output polynomial stays strictly G-invariant.
+                for o in range(n_orbits):
+                    if int(poly_arr[o]) in dropped_polys_set:
+                        dropped_orbits_set.add(o)
+
+                kept_poly_indices = np.asarray(
+                    [p for p in range(n_in_poly) if p not in dropped_polys_set],
+                    dtype=np.int32,
+                )
+                if kept_poly_indices.size == 0:
+                    raise ValueError(
+                        "All polynomials were dropped by remainder_policy='drop_unsupported'"
+                    )
+
+                deg0_orbits = [k for k in deg0_orbits if k not in dropped_orbits_set]
+                deg1_orbits = [k for k in deg1_orbits if k not in dropped_orbits_set]
+
+                if sc_plan is not None:
+                    sc_surv = [
+                        irred_higher[int(s)]
+                        for s in sc_plan.sc_slots.tolist()
+                        if irred_higher[int(s)] not in dropped_orbits_set
+                    ]
+                    need_recompile = len(sc_surv) != sc_plan.n_sc
+                    irred_higher = sc_surv
+                    if not irred_higher:
+                        sc_plan = None
+                    elif need_recompile:
+                        irr_off, irr_ed, irr_ex, irr_lens64 = _slice_csr(irred_higher)
+                        sc_plan = compile_star_chord_from_reps(
+                            counts_t,
+                            irr_off,
+                            irr_ed,
+                            irr_ex,
+                            irr_lens64,
+                            dtype=dtype,
+                            skip_profitability_check=True,
+                        )
+                    else:
+                        # Compact sc_slots to 0..n_sc-1 (exact same compiled eval_fn!)
+                        n_sc = sc_plan.n_sc
+                        sc_plan.sc_slots = np.arange(n_sc, dtype=np.int32)
+                        sc_plan.rem_slots = np.zeros(0, dtype=np.int32)
+                        sc_plan.stitch_perm = np.arange(n_sc, dtype=np.int32)
+                        irr_lens64 = np.asarray(
+                            [orbit_lens_arr[k] for k in irred_higher], dtype=np.int64
+                        )
+                else:
+                    irred_higher = []
+
+            self.has_irred_higher = len(irred_higher) > 0
+            self.n_irr_orbits = len(irred_higher)
+            self.m_irr_total = int(
+                sum(int(orbit_lens_arr[k]) for k in irred_higher)
+            )
+
+            if not self.has_irred_higher:
+                self.chosen_irred_backend = "none"
+                self.eval_irred_fn = None
+            elif sc_plan is not None and sc_plan.n_rem == 0:
+                self.star_chord_plan = sc_plan
+                self.m_sc_saved = sc_plan.saved_monos
+                self._sc_slots_j = jnp.asarray(sc_plan.sc_slots, dtype=jnp.int32)
+                self.chosen_irred_backend = "star_chord"
+                self._eval_irred_pure_fn_cache = sc_plan.eval_fn
+                self.eval_irred_fn = (
+                    _build_gpu_vram_tiled_sc(
+                        sc_plan.eval_fn,
+                        sc_plan.peak_elems_per_frame,
+                        self._gpu_vram_bytes,
+                    )
+                    if self.platform == "gpu"
+                    else sc_plan.eval_fn
+                )
+            elif sc_plan is not None and sc_plan.n_rem > 0:
+                # Lazy remainder expansion: expand ONLY sc_plan.rem_slots.
+                rem_slots = sc_plan.rem_slots
+                rem_lens64 = irr_lens64[rem_slots]
+                rem_total_rows = int(rem_lens64.sum())
+                if rem_total_rows > max_rem_rows:
+                    raise ValueError(
+                        f"Lazy remainder expansion requires {rem_total_rows:,} monomial rows "
+                        f"across {int(rem_slots.size)} uncovered orbit(s), exceeding "
+                        f"max_rem_rows={max_rem_rows:,}. Increase max_rem_rows or use "
+                        f"remainder_policy='drop_unsupported'."
+                    )
+                rem_blocks = []
+                for s in rem_slots.tolist():
+                    orig_k = irred_higher[int(s)]
+                    a, b = int(rep_offsets_arr[orig_k]), int(rep_offsets_arr[orig_k + 1])
+                    rem_blocks.append(
+                        expand_orbit_from_rep(
+                            rep_edges_arr[a:b],
+                            rep_exps_u8[a:b],
+                            counts_t,
+                            idx_i_np,
+                            idx_j_np,
+                            tri,
+                            expected_len=int(orbit_lens_arr[orig_k]),
+                        )
+                    )
+                rem_exps_u8 = np.vstack(rem_blocks)
+                rem_orb_lens = rem_lens64.astype(np.int32)
+                rem_max_deg = max(1, int(rem_exps_u8.sum(axis=1).max()))
+                rem_backend, rem_fn, rem_pure_fn, rem_pure_args = (
+                    self._build_irred_fallback(rem_exps_u8, rem_orb_lens, rem_max_deg)
+                )
+                self.star_chord_plan = sc_plan
+                self.m_sc_saved = sc_plan.saved_monos
+                self._sc_slots_j = jnp.asarray(sc_plan.sc_slots, dtype=jnp.int32)
+                self._rem_slots_j = jnp.asarray(sc_plan.rem_slots, dtype=jnp.int32)
+                self._sc_rem_fn = rem_fn
+                self._sc_rem_pure_fn = rem_pure_fn
+                stitch_j = jnp.asarray(sc_plan.stitch_perm, dtype=jnp.int32)
+                sc_fn = sc_plan.eval_fn
+                sc_runtime_fn = (
+                    _build_gpu_vram_tiled_sc(
+                        sc_fn, sc_plan.peak_elems_per_frame, self._gpu_vram_bytes
+                    )
+                    if self.platform == "gpu"
+                    else sc_fn
+                )
+
+                def _stitch(fn_sc, fn_rem):
+                    def _eval(y):
+                        return jnp.concatenate([fn_sc(y), fn_rem(y)], axis=-1)[
+                            ..., stitch_j
+                        ]
+
+                    return _eval
+
+                self.chosen_irred_backend = f"star_chord+{rem_backend}"
+                self.eval_irred_fn = _stitch(sc_runtime_fn, rem_fn)
+                if rem_pure_fn is not None:
+                    self._eval_irred_pure_fn_cache = _stitch(sc_fn, rem_pure_fn)
+                else:
+                    self._irr_pure_build_args = (
+                        rem_backend,
+                        rem_pure_args,
+                        sc_fn,
+                        stitch_j,
+                    )
+            else:
+                # sc_plan is None under remainder_policy="lazy": expand all irred_higher.
+                tot_irr_rows = int(irr_lens64.sum())
+                if tot_irr_rows > max_rem_rows:
+                    raise ValueError(
+                        f"No orbits were compiled by Star-Chord; expanding {tot_irr_rows:,} "
+                        f"monomial rows exceeds max_rem_rows={max_rem_rows:,}."
+                    )
+                irr_blocks = []
+                for orig_k in irred_higher:
+                    a, b = int(rep_offsets_arr[orig_k]), int(rep_offsets_arr[orig_k + 1])
+                    irr_blocks.append(
+                        expand_orbit_from_rep(
+                            rep_edges_arr[a:b],
+                            rep_exps_u8[a:b],
+                            counts_t,
+                            idx_i_np,
+                            idx_j_np,
+                            tri,
+                            expected_len=int(orbit_lens_arr[orig_k]),
+                        )
+                    )
+                irr_exps_u8 = np.vstack(irr_blocks)
+                irr_orb_lens = irr_lens64.astype(np.int32)
+                max_irr_deg = max(1, int(irr_exps_u8.sum(axis=1).max()))
+                backend, fn, pure_fn, pure_args = self._build_irred_fallback(
+                    irr_exps_u8, irr_orb_lens, max_irr_deg
+                )
+                self.chosen_irred_backend = backend
+                self.eval_irred_fn = fn
+                if pure_fn is not None:
+                    self._eval_irred_pure_fn_cache = pure_fn
+                else:
+                    self._irr_pure_build_args = (backend, pure_args, None, None)
+
+        # Build running_order over surviving orbits (original orbit indices)
+        running_order_orig: list[int] = []
+        self.n_deg0 = len(deg0_orbits)
+        if deg0_orbits:
+            self.deg0_vec = jnp.asarray(
+                [float(orbit_lens_arr[k]) for k in deg0_orbits], dtype=dtype
+            )
+            running_order_orig.extend(deg0_orbits)
+        else:
+            self.deg0_vec = None
+
+        self.n_deg1 = len(deg1_orbits)
+        if deg1_orbits:
+            W_deg1 = np.zeros((num_dist, len(deg1_orbits)), dtype=np.float64)
+            bu_all = block_of[idx_i_np]
+            bv_all = block_of[idx_j_np]
+            for col, k in enumerate(deg1_orbits):
+                a = int(rep_offsets_arr[k])
+                e_id = int(rep_edges_arr[a])
+                b0 = int(block_of[idx_i_np[e_id]])
+                b1 = int(block_of[idx_j_np[e_id]])
+                if b0 > b1:
+                    b0, b1 = b1, b0
+                mask = (bu_all == b0) & (bv_all == b1)
+                if int(mask.sum()) != int(orbit_lens_arr[k]):
+                    raise ValueError(
+                        f"Degree-1 orbit {k} expected length {int(orbit_lens_arr[k])}, "
+                        f"got {int(mask.sum())} edges for blocks ({b0}, {b1})"
+                    )
+                W_deg1[mask, col] = 1.0
+            self.W_deg1 = jnp.asarray(W_deg1, dtype=dtype)
+            running_order_orig.extend(deg1_orbits)
+        else:
+            self.W_deg1 = None
+
+        if irred_higher:
+            running_order_orig.extend(irred_higher)
+
+        # Compact surviving orbits to contiguous indices 0 .. n_surv_orbits - 1
+        surv_orig_orbits = sorted(running_order_orig)
+        n_surv_orbits = len(surv_orig_orbits)
+        orig_to_surv = {orig_k: i for i, orig_k in enumerate(surv_orig_orbits)}
+        running_order = [orig_to_surv[orig_k] for orig_k in running_order_orig]
+        g_to_run = {k: idx for idx, k in enumerate(running_order)}
+
+        self.num_poly = n_surv_orbits
+        self.dropped_orbit_indices = np.asarray(sorted(dropped_orbits_set), dtype=np.int32)
+        self.kept_poly_indices = kept_poly_indices
+
+        n_out_poly = int(kept_poly_indices.shape[0])
+        self.raw_num_poly = n_out_poly
+
+        # Remap poly_of_orbit / coeff_of_orbit to surviving compact orbit/poly indices
+        old_p_to_new = {int(old_p): new_p for new_p, old_p in enumerate(kept_poly_indices.tolist())}
+        surv_poly = np.asarray(
+            [old_p_to_new[int(poly_arr[orig_k])] for orig_k in surv_orig_orbits],
+            dtype=np.int32,
+        )
+        surv_coeff = np.asarray(
+            [float(coeff_arr[orig_k]) for orig_k in surv_orig_orbits],
+            dtype=np.float64,
+        )
+        is_identity_poly_map = (
+            n_out_poly == n_surv_orbits
+            and np.array_equal(surv_poly, np.arange(n_surv_orbits, dtype=np.int32))
+            and bool(np.all(surv_coeff == 1.0))
+        )
+        if is_identity_poly_map:
+            self._rep_poly_agg = None
+        else:
+            self._rep_poly_agg = (
+                jnp.asarray(surv_poly, dtype=jnp.int32),
+                jnp.asarray(surv_coeff, dtype=dtype),
+                n_out_poly,
+            )
+
+        self.is_pure_irred_identity = (
+            self._rep_poly_agg is None
+            and self.n_deg0 == 0
+            and self.n_deg1 == 0
+            and running_order == list(range(n_surv_orbits))
+        )
+        uniq_to_run = np.asarray(
+            [g_to_run[k] for k in range(n_surv_orbits)], dtype=np.int32
+        )
+        self.final_perm = jnp.asarray(uniq_to_run, dtype=jnp.int32)
+        self.run_to_uniq = jnp.asarray(running_order, dtype=jnp.int32)
+
+        surv_lens = orbit_lens_arr[surv_orig_orbits]
+        surv_degs = orb_degs[surv_orig_orbits]
+        self.basis_info = BasisInfo(
+            num_atoms=num_atoms,
+            num_flat_mono=int(surv_lens.sum()),
+            num_poly=n_out_poly,
+            max_degree=int(surv_degs.max()) if surv_degs.size else 0,
+        )
+        # Compact deterministic fingerprint payload (O(nnz), never touches flat B)
+        fp_off, fp_ed, fp_ex, fp_lens = _slice_csr(surv_orig_orbits)
+        self._rep_fingerprint_payload = (
+            counts_t,
+            n_out_poly,
+            fp_off,
+            fp_ed,
+            fp_ex,
+            fp_lens,
+            surv_poly,
+            surv_coeff,
+        )
+
     def basis_fingerprint(self) -> str:
         """Hex SHA-256 digest of the raw flat basis, computed once and cached.
 
@@ -741,12 +1333,33 @@ class CompiledBasisPlan:
         """
         if self._basis_fingerprint is None:
             h = hashlib.sha256()
-            h.update(
-                f"{self.raw_flat_u8.shape[0]}:{self.raw_flat_u8.shape[1]}:"
-                f"{self.raw_orbit_len.shape[0]}|".encode("ascii")
-            )
-            h.update(np.ascontiguousarray(self.raw_flat_u8, dtype=np.uint8).tobytes())
-            h.update(np.ascontiguousarray(self.raw_orbit_len, dtype=np.int32).tobytes())
+            if self.raw_flat_u8 is not None:
+                h.update(
+                    f"{self.raw_flat_u8.shape[0]}:{self.raw_flat_u8.shape[1]}:"
+                    f"{self.raw_orbit_len.shape[0]}|".encode("ascii")
+                )
+                h.update(np.ascontiguousarray(self.raw_flat_u8, dtype=np.uint8).tobytes())
+                h.update(np.ascontiguousarray(self.raw_orbit_len, dtype=np.int32).tobytes())
+            else:
+                (
+                    counts_t,
+                    n_out_poly,
+                    fp_off,
+                    fp_ed,
+                    fp_ex,
+                    fp_lens,
+                    surv_poly,
+                    surv_coeff,
+                ) = self._rep_fingerprint_payload
+                h.update(
+                    f"reps_v1:{counts_t}:{n_out_poly}:{fp_lens.shape[0]}|".encode("ascii")
+                )
+                h.update(np.ascontiguousarray(fp_off, dtype=np.int32).tobytes())
+                h.update(np.ascontiguousarray(fp_ed, dtype=np.int32).tobytes())
+                h.update(np.ascontiguousarray(fp_ex, dtype=np.uint8).tobytes())
+                h.update(np.ascontiguousarray(fp_lens, dtype=np.int64).tobytes())
+                h.update(np.ascontiguousarray(surv_poly, dtype=np.int32).tobytes())
+                h.update(np.ascontiguousarray(surv_coeff, dtype=np.float64).tobytes())
             self._basis_fingerprint = h.hexdigest()
         return self._basis_fingerprint
 
@@ -794,6 +1407,7 @@ class CompiledBasisPlan:
                 rem_pure = None
                 if (
                     sc_fn is None
+                    and self._dedup_flat_u8 is not None
                     and m_tot >= int(self._PURE_LAX_STAR_CHORD_MIN_MONOS)
                     and bool(np.any(orb_lens > 1))
                     and _star_chord_compression_is_profitable(m_tot, int(orb_lens.size))
@@ -963,6 +1577,8 @@ class CompiledBasisPlan:
 
     def _is_cpu_low_sym_1wave(self) -> bool:
         """Return True for large low-symmetry CPU bases with no ring/Star-Chord compression."""
+        if self.raw_flat_u8 is None:
+            return False
         m = self.basis_info.num_flat_mono
         return (
             self.platform == "cpu"
@@ -977,6 +1593,8 @@ class CompiledBasisPlan:
 
     def _should_use_cpu_1wave_hessian(self, dt: Any) -> bool:
         """Return True when CPU B = 1 analytical Hessian would otherwise run pure-LAX lax.scan."""
+        if self.raw_flat_u8 is None:
+            return False
         if self.platform != "cpu" or self.chosen_irred_backend not in (
             "cpu_scan",
             "star_chord+cpu_scan",
@@ -1094,7 +1712,21 @@ class CompiledBasisPlan:
                 wi = Wi_j.astype(dt) if Wi_j.dtype != dt else Wi_j
                 p_sol_top = p_sol_top + _mm_hi(p_irr_all[..., irr_slots], wi)
             p_run = jnp.concatenate([p_run, p_sol_top], axis=-1)
-        return p_run[..., self.final_perm]
+        p_orb = p_run[..., self.final_perm]
+        if self._rep_poly_agg is not None:
+            poly_j, coeff_j, n_out = self._rep_poly_agg
+            c_cast = coeff_j.astype(dt) if coeff_j.dtype != dt else coeff_j
+            p_w = p_orb * c_cast
+            if p_w.ndim == 1:
+                return jax.ops.segment_sum(p_w, poly_j, num_segments=n_out)
+            return jnp.moveaxis(
+                jax.ops.segment_sum(
+                    jnp.moveaxis(p_w, -1, 0), poly_j, num_segments=n_out
+                ),
+                0,
+                -1,
+            )
+        return p_orb
 
     def _coords_to_u(self, xyz: jax.Array) -> jax.Array:
         diff = xyz[..., self.idx_i, :] - xyz[..., self.idx_j, :]
@@ -1104,7 +1736,8 @@ class CompiledBasisPlan:
     def _ring_desc_is_more_expensive_than_flat(self) -> bool:
         """Return True when the dense ring reconstruction costs more than the flat basis."""
         return (
-            len(self.compiled_steps) > 0
+            self.raw_flat_u8 is not None
+            and len(self.compiled_steps) > 0
             and self.basis_info.num_flat_mono <= 400_000
             and self._ring_dense_elems
             > self.basis_info.num_flat_mono * max(4, self.num_dist)
@@ -1234,7 +1867,14 @@ class CompiledBasisPlan:
 
     def prepare_readout_weights(self, A_raw: jax.Array):
         dt = A_raw.dtype
-        if self.has_dup_orbits:
+        if self._rep_poly_agg is not None:
+            poly_j, coeff_j, _ = self._rep_poly_agg
+            c_cast = coeff_j.astype(dt) if coeff_j.dtype != dt else coeff_j
+            if A_raw.ndim == 1:
+                A_uniq = A_raw[poly_j] * c_cast
+            else:
+                A_uniq = A_raw[poly_j] * c_cast[:, None]
+        elif self.has_dup_orbits:
             A_uniq = jax.ops.segment_sum(
                 A_raw, self.raw_to_uniq_j, num_segments=self.num_poly
             )
@@ -1546,18 +2186,26 @@ class CompiledBasisPlan:
             dy_dr_over_r = -y / r2
         return diff, r2, safe_r, r, y, dy_dr_over_r
 
+    def _scatter_pair_forces(self, xyz: jax.Array, pair_f: jax.Array) -> jax.Array:
+        if self.S_inc is not None:
+            s_inc = (
+                self.S_inc.astype(xyz.dtype)
+                if self.S_inc.dtype != xyz.dtype
+                else self.S_inc
+            )
+            return _mm_hi(s_inc, pair_f)
+        g_xyz = jnp.zeros_like(xyz)
+        g_xyz = g_xyz.at[self.idx_i].add(pair_f)
+        g_xyz = g_xyz.at[self.idx_j].add(-pair_f)
+        return g_xyz
+
     def energy_and_forces(
         self, xyz: jax.Array, energy_from_y_fn: Callable[[jax.Array], jax.Array]
     ) -> Tuple[jax.Array, jax.Array]:
         diff, _, _, _, y, dy_dr_over_r = self._pair_geom_y(xyz)
         V, g_y = jax.value_and_grad(energy_from_y_fn)(y)
         pair_w = g_y * dy_dr_over_r
-        s_inc = (
-            self.S_inc.astype(xyz.dtype)
-            if self.S_inc.dtype != xyz.dtype
-            else self.S_inc
-        )
-        g_xyz = _mm_hi(s_inc, pair_w[:, None] * diff)
+        g_xyz = self._scatter_pair_forces(xyz, pair_w[:, None] * diff)
         return V, -g_xyz
 
     def _energy_and_forces_from_u(
@@ -1575,12 +2223,7 @@ class CompiledBasisPlan:
             u = jnp.asarray(self.ln_alpha, dtype=xyz.dtype) - jnp.log(r)
             du_dr_over_r = -jnp.ones_like(r) / r2
         V, g_u = jax.value_and_grad(energy_from_u_fn)(u)
-        s_inc = (
-            self.S_inc.astype(xyz.dtype)
-            if self.S_inc.dtype != xyz.dtype
-            else self.S_inc
-        )
-        g_xyz = _mm_hi(s_inc, (g_u * du_dr_over_r)[:, None] * diff)
+        g_xyz = self._scatter_pair_forces(xyz, (g_u * du_dr_over_r)[:, None] * diff)
         return V, -g_xyz
 
     def energy_forces_and_hessian_from_y(

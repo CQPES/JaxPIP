@@ -158,24 +158,52 @@ def main() -> None:
 
             with np.load(args.basis_file, allow_pickle=False) as z:
                 keys = z.files
-                b_key = "B" if "B" in keys else "basis_matrix"
-                s_key = "s" if "s" in keys else "poly_seg_ids"
-                if b_key not in keys or s_key not in keys:
-                    raise KeyError(
-                        "expected keys ('B', 's') or "
-                        f"('basis_matrix', 'poly_seg_ids'), got {keys}"
+                if (
+                    ("format" in keys and str(z["format"]) == "scpip_reps_v1")
+                    or ("rep_offsets" in keys and "rep_edges" in keys)
+                ):
+                    counts = [int(c) for c in np.asarray(z["counts"]).tolist()]
+                    orbit_lens = np.asarray(z["orbit_lens"], dtype=np.int64)
+                    rep_offsets = np.asarray(z["rep_offsets"], dtype=np.int64)
+                    rep_exps = np.asarray(z["rep_exps"], dtype=np.uint8)
+                    n_orb = int(orbit_lens.shape[0])
+                    if "poly_of_orbit" in keys:
+                        n_poly = int(np.asarray(z["poly_of_orbit"]).max()) + 1
+                    else:
+                        n_poly = n_orb
+                    max_deg = max(
+                        (
+                            int(rep_exps[rep_offsets[i] : rep_offsets[i + 1]].sum())
+                            for i in range(n_orb)
+                        ),
+                        default=0,
                     )
-                B, s = _validate_flat_basis(z[b_key], z[s_key])
+                    basis_info = BasisInfo(
+                        num_atoms=sum(counts),
+                        num_flat_mono=int(orbit_lens.sum()),
+                        num_poly=n_poly,
+                        max_degree=max_deg,
+                    )
+                    print(basis_info)
+                else:
+                    b_key = "B" if "B" in keys else "basis_matrix"
+                    s_key = "s" if "s" in keys else "poly_seg_ids"
+                    if b_key not in keys or s_key not in keys:
+                        raise KeyError(
+                            "expected keys ('B', 's') or "
+                            f"('basis_matrix', 'poly_seg_ids'), got {keys}"
+                        )
+                    B, s = _validate_flat_basis(z[b_key], z[s_key])
 
-            # Compute the info directly in flat form (no nested list expansion).
-            num_dist = int(B.shape[1])
-            basis_info = BasisInfo(
-                num_atoms=(1 + math.isqrt(1 + 8 * num_dist)) // 2,
-                num_flat_mono=int(B.shape[0]),
-                num_poly=int(s.max()) + 1,
-                max_degree=int(B.sum(axis=1, dtype=np.int32).max()),
-            )
-            print(basis_info)
+                    # Compute the info directly in flat form (no nested list expansion).
+                    num_dist = int(B.shape[1])
+                    basis_info = BasisInfo(
+                        num_atoms=(1 + math.isqrt(1 + 8 * num_dist)) // 2,
+                        num_flat_mono=int(B.shape[0]),
+                        num_poly=int(s.max()) + 1,
+                        max_degree=int(B.sum(axis=1, dtype=np.int32).max()),
+                    )
+                    print(basis_info)
         else:
             from jaxpip.basis import get_basis_info, load_basis
 

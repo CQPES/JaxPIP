@@ -103,3 +103,14 @@ def flatten_basis(
     segments = [i for i, b in enumerate(basis_set) for _ in b]
 
     return exponents, segments
+
+
+from jaxpip.basis.reps import compress_basis_to_reps, compress_flat_to_reps  # noqa: E402
+
+__all__ = [
+    "load_basis",
+    "get_basis_info",
+    "flatten_basis",
+    "compress_basis_to_reps",
+    "compress_flat_to_reps",
+]

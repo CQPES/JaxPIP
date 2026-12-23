@@ -16,6 +16,30 @@ from jaxpip.descriptor.kernel import kernel_morse, kernel_reciprocal
 from jaxpip.types import InvariantBasis
 
 
+def _validate_descriptor_kwargs(
+    alpha: float,
+    decay_kernel: str,
+    dtype: Any,
+) -> float:
+    if not jnp.issubdtype(jnp.dtype(dtype), jnp.floating):
+        raise ValueError(
+            f"PolynomialDescriptor dtype must be a floating-point type "
+            f"(e.g. jnp.float64 or jnp.float32), got {dtype!r}"
+        )
+    if dtype == jnp.float64 and not jax.config.read("jax_enable_x64"):
+        warnings.warn(
+            "PolynomialDescriptor is initialized with float64, "
+            "but JAX x64 is not enabled. "
+            "Please call `jax.config.update('jax_enable_x64', True)` "
+            "at the beginning of your script.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if decay_kernel not in ("morse", "reciprocal"):
+        raise KeyError(f"Unsupported decay_kernel: {decay_kernel!r}")
+    return _validate_alpha(alpha)
+
+
 class PolynomialDescriptor:
     def __init__(
         self,
@@ -35,26 +59,7 @@ class PolynomialDescriptor:
             dtype (Any): Floating point precision (jnp.float64 or jnp.float32).
                 Defaults to jnp.float64.
         """
-        if not jnp.issubdtype(jnp.dtype(dtype), jnp.floating):
-            raise ValueError(
-                f"PolynomialDescriptor dtype must be a floating-point type "
-                f"(e.g. jnp.float64 or jnp.float32), got {dtype!r}"
-            )
-
-        if dtype == jnp.float64 and not jax.config.read("jax_enable_x64"):
-            warnings.warn(
-                "PolynomialDescriptor is initialized with float64, "
-                "but JAX x64 is not enabled. "
-                "Please call `jax.config.update('jax_enable_x64', True)` "
-                "at the beginning of your script.",
-                UserWarning,
-                stacklevel=2,
-            )
-
-        if decay_kernel not in ("morse", "reciprocal"):
-            raise KeyError(f"Unsupported decay_kernel: {decay_kernel!r}")
-
-        alpha = _validate_alpha(alpha)
+        alpha = _validate_descriptor_kwargs(alpha, decay_kernel, dtype)
 
         self.dtype = dtype
         self.alpha = alpha
@@ -74,8 +79,45 @@ class PolynomialDescriptor:
         self._basis_matrix_cache: Optional[jax.Array] = None
         self._poly_seg_ids_cache: Optional[jax.Array] = None
 
+    @classmethod
+    def _from_plan(
+        cls,
+        plan: CompiledBasisPlan,
+        alpha: float,
+        decay_kernel: str,
+        dtype: Any,
+    ) -> "PolynomialDescriptor":
+        self = cls.__new__(cls)
+        self.dtype = dtype
+        self.alpha = alpha
+        self.decay_kernel = decay_kernel
+        self._plan = plan
+        self.basis_info = plan.basis_info
+        self._idx_i = plan.idx_i
+        self._idx_j = plan.idx_j
+        self._poly_seg_ids_are_sorted = True
+        self._basis_matrix_cache = None
+        self._poly_seg_ids_cache = None
+        return self
+
+    @property
+    def kept_poly_indices(self) -> np.ndarray:
+        """Indices of input polynomials retained in the compiled descriptor."""
+        return self._plan.kept_poly_indices
+
+    @property
+    def dropped_orbit_indices(self) -> np.ndarray:
+        """Indices of input orbits dropped under ``remainder_policy='drop_unsupported'``."""
+        return self._plan.dropped_orbit_indices
+
     @property
     def basis_matrix(self) -> jax.Array:
+        if self._plan.raw_flat_u8 is None:
+            raise RuntimeError(
+                "basis_matrix is unavailable for a zero-materialization "
+                "representative-compiled descriptor (the flat (N_mu, N_d) "
+                "monomial matrix was never allocated)."
+            )
         if self._basis_matrix_cache is None:
             with jax.ensure_compile_time_eval():
                 self._basis_matrix_cache = jnp.asarray(
@@ -85,6 +127,12 @@ class PolynomialDescriptor:
 
     @property
     def poly_seg_ids(self) -> jax.Array:
+        if self._plan.raw_orbit_len is None:
+            raise RuntimeError(
+                "poly_seg_ids is unavailable for a zero-materialization "
+                "representative-compiled descriptor (the flat (N_mu, N_d) "
+                "monomial matrix was never allocated)."
+            )
         if self._poly_seg_ids_cache is None:
             seg_np = np.repeat(
                 np.arange(self.basis_info.num_poly, dtype=np.int32),
@@ -143,30 +191,89 @@ class PolynomialDescriptor:
         decay_kernel: Literal["morse", "reciprocal"] = "morse",
         alpha: float = 1.0,
         dtype: Any = jnp.float64,
+        *,
+        remainder_policy: Literal["lazy", "drop_unsupported", "error"] = "lazy",
+        max_rem_rows: int = 2_000_000,
     ) -> "PolynomialDescriptor":
-        """Initilize PolynomialDescriptor from basis set json.
+        """Initialize PolynomialDescriptor from a basis file (JSON, flat .npz, or reps .npz).
 
-        A ``.npz`` file holding a flat ``(B, s)`` basis (keys ``B`` / ``s``, or
-        ``basis_matrix`` / ``poly_seg_ids``) is loaded directly through
-        :meth:`from_flat`, skipping the nested-list flattening.  Every other
-        extension goes through the ``InvariantBasis`` JSON loader unchanged.
+        A ``.npz`` file holding compact CSR orbit representatives
+        (``format == "scpip_reps_v1"`` or keys ``rep_offsets`` / ``rep_edges``)
+        is compiled directly via :meth:`from_reps` without materializing the
+        flat ``(N_mu, N_d)`` matrix.  A ``.npz`` file holding a flat ``(B, s)``
+        basis (keys ``B`` / ``s``, or ``basis_matrix`` / ``poly_seg_ids``) is
+        loaded via :meth:`from_flat`.  Every other extension goes through the
+        ``InvariantBasis`` JSON loader unchanged.
         """
         if basis_file.endswith(".npz"):
+            is_reps = False
+            reps_data = None
             try:
                 with np.load(basis_file, allow_pickle=False) as z:
                     keys = z.files
-                    b_key = "B" if "B" in keys else "basis_matrix"
-                    s_key = "s" if "s" in keys else "poly_seg_ids"
-                    if b_key not in keys or s_key not in keys:
-                        raise KeyError(
-                            "expected keys ('B', 's') or "
-                            f"('basis_matrix', 'poly_seg_ids'), got {keys}"
+                    if (
+                        ("format" in keys and str(z["format"]) == "scpip_reps_v1")
+                        or ("rep_offsets" in keys and "rep_edges" in keys)
+                    ):
+                        is_reps = True
+                        req = ("counts", "rep_offsets", "rep_edges", "rep_exps", "orbit_lens")
+                        missing = [k for k in req if k not in keys]
+                        if missing:
+                            raise KeyError(
+                                f"representative .npz missing required keys {missing}, got {keys}"
+                            )
+                        reps_data = (
+                            tuple(int(c) for c in np.asarray(z["counts"]).tolist()),
+                            np.array(z["rep_offsets"], copy=True),
+                            np.array(z["rep_edges"], copy=True),
+                            np.array(z["rep_exps"], copy=True),
+                            np.array(z["orbit_lens"], copy=True),
+                            np.array(z["poly_of_orbit"], copy=True) if "poly_of_orbit" in keys else None,
+                            np.array(z["coeff_of_orbit"], copy=True) if "coeff_of_orbit" in keys else None,
                         )
-                    # Validate the (B, s) data here so that a malformed file is
-                    # reported as a failed load, exactly like a malformed JSON basis.
-                    basis_matrix, poly_seg_ids = _validate_flat_basis(z[b_key], z[s_key])
+                    else:
+                        b_key = "B" if "B" in keys else "basis_matrix"
+                        s_key = "s" if "s" in keys else "poly_seg_ids"
+                        if b_key not in keys or s_key not in keys:
+                            raise KeyError(
+                                "expected keys ('B', 's'), "
+                                "('basis_matrix', 'poly_seg_ids'), or "
+                                f"('counts', 'rep_offsets', 'rep_edges', 'rep_exps', 'orbit_lens'), "
+                                f"got {keys}"
+                            )
+                        # Validate the (B, s) data here so that a malformed file is
+                        # reported as a failed load, exactly like a malformed JSON basis.
+                        basis_matrix, poly_seg_ids = _validate_flat_basis(
+                            z[b_key], z[s_key]
+                        )
             except Exception as e:
                 raise RuntimeError(f"Failed to load basis file: {e}") from e
+
+            if is_reps:
+                (
+                    counts,
+                    rep_offsets,
+                    rep_edges,
+                    rep_exps,
+                    orbit_lens,
+                    poly_of_orbit,
+                    coeff_of_orbit,
+                ) = reps_data
+                return cls.from_reps(
+                    counts,
+                    rep_offsets,
+                    rep_edges,
+                    rep_exps,
+                    orbit_lens,
+                    poly_of_orbit=poly_of_orbit,
+                    coeff_of_orbit=coeff_of_orbit,
+                    decay_kernel=decay_kernel,
+                    alpha=alpha,
+                    dtype=dtype,
+                    remainder_policy=remainder_policy,
+                    max_rem_rows=max_rem_rows,
+                )
+
             # Built outside the try: bad alpha / decay_kernel / dtype arguments
             # raise the same errors here as on the JSON path.
             return cls.from_flat(
@@ -221,31 +328,8 @@ class PolynomialDescriptor:
                 covering ``0 .. P - 1`` contiguously.
             decay_kernel, alpha, dtype: same as the constructor.
         """
-        if not jnp.issubdtype(jnp.dtype(dtype), jnp.floating):
-            raise ValueError(
-                f"PolynomialDescriptor dtype must be a floating-point type "
-                f"(e.g. jnp.float64 or jnp.float32), got {dtype!r}"
-            )
-        if dtype == jnp.float64 and not jax.config.read("jax_enable_x64"):
-            warnings.warn(
-                "PolynomialDescriptor is initialized with float64, "
-                "but JAX x64 is not enabled. "
-                "Please call `jax.config.update('jax_enable_x64', True)` "
-                "at the beginning of your script.",
-                UserWarning,
-                stacklevel=2,
-            )
-        if decay_kernel not in ("morse", "reciprocal"):
-            raise KeyError(f"Unsupported decay_kernel: {decay_kernel!r}")
-
-        alpha = _validate_alpha(alpha)
-
-        self = cls.__new__(cls)
-        self.dtype = dtype
-        self.alpha = alpha
-        self.decay_kernel = decay_kernel
-
-        self._plan = CompiledBasisPlan.from_flat(
+        alpha = _validate_descriptor_kwargs(alpha, decay_kernel, dtype)
+        plan = CompiledBasisPlan.from_flat(
             basis_matrix,
             poly_seg_ids,
             alpha=alpha,
@@ -253,11 +337,111 @@ class PolynomialDescriptor:
             dtype=dtype,
             _prevalidated=_prevalidated,
         )
-        self.basis_info = self._plan.basis_info
-        self._idx_i = self._plan.idx_i
-        self._idx_j = self._plan.idx_j
-        self._poly_seg_ids_are_sorted = True
+        return cls._from_plan(plan, alpha=alpha, decay_kernel=decay_kernel, dtype=dtype)
 
-        self._basis_matrix_cache: Optional[jax.Array] = None
-        self._poly_seg_ids_cache: Optional[jax.Array] = None
-        return self
+    @classmethod
+    def from_reps(
+        cls,
+        reps_or_counts: Any,
+        rep_offsets: Any = None,
+        rep_edges: Any = None,
+        rep_exps: Any = None,
+        orbit_lens: Any = None,
+        *,
+        poly_of_orbit: Any = None,
+        coeff_of_orbit: Any = None,
+        decay_kernel: Literal["morse", "reciprocal"] = "morse",
+        alpha: float = 1.0,
+        dtype: Any = jnp.float64,
+        remainder_policy: Literal["lazy", "drop_unsupported", "error"] = "lazy",
+        max_rem_rows: int = 2_000_000,
+    ) -> "PolynomialDescriptor":
+        """Initialize a zero-materialization descriptor directly from orbit representatives.
+
+        Accepts either an ``OrbitRepBasis``-like object as the sole positional
+        argument (with attributes ``stoichiometry``/``counts``, ``rep_offsets``,
+        ``rep_edges``, ``rep_exps``, ``orbit_lens``, and optional
+        ``poly_of_orbit`` / ``coeff_of_orbit``), or the raw arrays explicitly.
+        """
+        if rep_offsets is None and hasattr(reps_or_counts, "rep_offsets"):
+            obj = reps_or_counts
+            counts = getattr(obj, "stoichiometry", None)
+            if counts is None:
+                counts = getattr(obj, "counts")
+            rep_offsets = obj.rep_offsets
+            rep_edges = obj.rep_edges
+            rep_exps = obj.rep_exps
+            orbit_lens = obj.orbit_lens
+            if poly_of_orbit is None:
+                poly_of_orbit = getattr(obj, "poly_of_orbit", None)
+            if coeff_of_orbit is None:
+                coeff_of_orbit = getattr(obj, "coeff_of_orbit", None)
+        else:
+            counts = reps_or_counts
+            if (
+                rep_offsets is None
+                or rep_edges is None
+                or rep_exps is None
+                or orbit_lens is None
+            ):
+                raise ValueError(
+                    "from_reps requires either an OrbitRepBasis object or all of "
+                    "(counts, rep_offsets, rep_edges, rep_exps, orbit_lens)."
+                )
+
+        alpha = _validate_descriptor_kwargs(alpha, decay_kernel, dtype)
+        plan = CompiledBasisPlan.from_reps(
+            counts=counts,
+            rep_offsets=rep_offsets,
+            rep_edges=rep_edges,
+            rep_exps=rep_exps,
+            orbit_lens=orbit_lens,
+            poly_of_orbit=poly_of_orbit,
+            coeff_of_orbit=coeff_of_orbit,
+            alpha=alpha,
+            decay_kernel=decay_kernel,
+            dtype=dtype,
+            remainder_policy=remainder_policy,
+            max_rem_rows=max_rem_rows,
+        )
+        return cls._from_plan(plan, alpha=alpha, decay_kernel=decay_kernel, dtype=dtype)
+
+    @classmethod
+    def from_scpip(
+        cls,
+        counts: Any,
+        d_max: Optional[int] = None,
+        k_max: int = 4,
+        rule: str = "connected",
+        *,
+        d_max_by_k: Optional[dict[int, int]] = None,
+        decay_kernel: Literal["morse", "reciprocal"] = "morse",
+        alpha: float = 1.0,
+        dtype: Any = jnp.float64,
+        remainder_policy: Literal["lazy", "drop_unsupported", "error"] = "lazy",
+        max_rem_rows: int = 2_000_000,
+    ) -> "PolynomialDescriptor":
+        """Build a zero-materialization Global SC-PIP descriptor on the fly via ``scpip_gen``."""
+        try:
+            from scpip_gen import build_orbit_reps
+        except ImportError as exc:
+            raise ImportError(
+                "PolynomialDescriptor.from_scpip requires the 'scpip_gen' package "
+                "(install SC-PIP-NN or add its src/ directory to PYTHONPATH)."
+            ) from exc
+
+        reps = build_orbit_reps(
+            counts,
+            d_max=d_max,
+            k_max=None if d_max_by_k is not None else k_max,
+            d_max_by_k=d_max_by_k,
+            rule=rule,
+        )
+        return cls.from_reps(
+            reps,
+            decay_kernel=decay_kernel,
+            alpha=alpha,
+            dtype=dtype,
+            remainder_policy=remainder_policy,
+            max_rem_rows=max_rem_rows,
+        )

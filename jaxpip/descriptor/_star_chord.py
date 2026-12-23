@@ -26,9 +26,10 @@ via ``rem_slots`` and ``stitch_perm``.
 
 from __future__ import annotations
 
+import itertools
 import math
-from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import defaultdict, deque
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import jax
 import numpy as np
@@ -1767,6 +1768,463 @@ def compile_star_chord_irred(
         rem_slots=rem_slots,
         rem_rows=rem_rows,
         saved_monos=int(irr_orb_lens[sc_slots].sum()),
+        stitch_perm=stitch,
+        k_t=int(consts.k_t),
+        p_max=int(consts.p_max),
+        n_hub_products=int(consts.n_hub),
+        n_pair_terms=int(consts.n_pair + consts.n_bi_L),
+        family_counts=family_counts,
+        block_sizes=block_sizes,
+        max_verify_err=max_err,
+        peak_elems_per_frame=int(consts.peak_elems_per_frame),
+    )
+
+
+def _local_orbit_bfs(
+    edges_loc: Tuple[Tuple[int, int, int], ...],
+    local_block_ranges: Tuple[Tuple[int, int], ...],
+    k: int,
+) -> List[Tuple[Tuple[int, int, int], ...]]:
+    """Enumerate the exact local permutation orbit of one k-atom monomial via adjacent swaps."""
+    start = tuple(sorted(edges_loc))
+    swaps = []
+    for lo, hi in local_block_ranges:
+        for u in range(lo, hi - 1):
+            swaps.append((u, u + 1))
+    if not swaps:
+        return [start]
+
+    visited = {start}
+    queue = deque([start])
+    while queue:
+        cur = queue.popleft()
+        for a, b in swaps:
+            nxt_edges = []
+            for u, v, e in cur:
+                nu = b if u == a else (a if u == b else u)
+                nv = b if v == a else (a if v == b else v)
+                if nu > nv:
+                    nu, nv = nv, nu
+                nxt_edges.append((nu, nv, e))
+            nxt = tuple(sorted(nxt_edges))
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return sorted(visited)
+
+
+def expand_orbit_from_rep(
+    rep_edges: np.ndarray,
+    rep_exps: np.ndarray,
+    counts: Sequence[int],
+    iu: np.ndarray,
+    ju: np.ndarray,
+    tri: np.ndarray,
+    *,
+    block_atom_pools: Optional[Sequence[np.ndarray]] = None,
+    expected_len: Optional[int] = None,
+) -> np.ndarray:
+    """Expand ONE sparse orbit representative into its exact G-orbit rows (M, N_d) uint8.
+
+    When ``block_atom_pools`` is provided (e.g. a small active subset per block
+    for zero-memory verification), restricts combinations strictly to those pools.
+    """
+    n_atoms = int(tri.shape[0])
+    n_d = int(iu.shape[0])
+    counts_t = tuple(int(c) for c in counts)
+    n_blocks = len(counts_t)
+
+    if rep_edges.size == 0:
+        return np.zeros((1, n_d), dtype=np.uint8)
+
+    offsets = [sum(counts_t[:b]) for b in range(n_blocks)]
+    block_of = np.repeat(np.arange(n_blocks, dtype=np.int32), counts_t)
+
+    # Identify active atoms grouped by element block
+    u_arr = iu[rep_edges]
+    v_arr = ju[rep_edges]
+    active_by_blk: List[List[int]] = [[] for _ in range(n_blocks)]
+    seen_atoms = sorted(set(u_arr.tolist()) | set(v_arr.tolist()))
+    for a in seen_atoms:
+        active_by_blk[int(block_of[a])].append(int(a))
+
+    # Relabel active atoms to 0 .. k-1 grouped by block
+    atom_to_loc: Dict[int, int] = {}
+    local_ranges: List[Tuple[int, int]] = []
+    active_blocks: List[Tuple[int, int]] = []  # (block_id, c_b)
+    cursor = 0
+    for b in range(n_blocks):
+        atoms_b = active_by_blk[b]
+        if not atoms_b:
+            continue
+        for a in atoms_b:
+            atom_to_loc[a] = cursor
+            cursor += 1
+        local_ranges.append((cursor - len(atoms_b), cursor))
+        active_blocks.append((b, len(atoms_b)))
+    k = cursor
+
+    edges_loc = []
+    for u, v, e in zip(u_arr.tolist(), v_arr.tolist(), rep_exps.tolist()):
+        lu, lv = atom_to_loc[u], atom_to_loc[v]
+        if lu > lv:
+            lu, lv = lv, lu
+        edges_loc.append((lu, lv, int(e)))
+
+    local_orbit = _local_orbit_bfs(tuple(edges_loc), tuple(local_ranges), k)
+    loc_size = len(local_orbit)
+
+    # Check pools and subset multiplicity
+    pools = []
+    n_comb = 1
+    for b, c_b in active_blocks:
+        if block_atom_pools is not None:
+            pool_b = np.asarray(block_atom_pools[b], dtype=np.int64)
+        else:
+            pool_b = np.arange(offsets[b], offsets[b] + counts_t[b], dtype=np.int64)
+        if pool_b.size < c_b:
+            return np.zeros((0, n_d), dtype=np.uint8)
+        n_comb *= math.comb(int(pool_b.size), c_b)
+        pools.append((pool_b, c_b))
+
+    total_rows = n_comb * loc_size
+    if expected_len is not None and block_atom_pools is None and total_rows != int(expected_len):
+        raise ValueError(
+            f"Orbit expansion length {total_rows} != expected_len {expected_len}"
+        )
+
+    # Build (n_comb, k) atom-assignment table via Cartesian product of ascending subsets
+    subset_tab = np.zeros((1, 0), dtype=np.int64)
+    for pool_b, c_b in pools:
+        combs_b = np.asarray(list(itertools.combinations(pool_b.tolist(), c_b)), dtype=np.int64)
+        subset_tab = np.concatenate(
+            [
+                np.repeat(subset_tab, combs_b.shape[0], axis=0),
+                np.tile(combs_b, (subset_tab.shape[0], 1)),
+            ],
+            axis=1,
+        )
+
+    # Local edges as dense arrays (loc_size, n_nz_edges)
+    n_e = len(local_orbit[0])
+    loc_u = np.array([[t[0] for t in row] for row in local_orbit], dtype=np.int64)
+    loc_v = np.array([[t[1] for t in row] for row in local_orbit], dtype=np.int64)
+    loc_exp = np.array([[t[2] for t in row] for row in local_orbit], dtype=np.uint8)
+
+    out = np.zeros((total_rows, n_d), dtype=np.uint8)
+    # Chunk over subsets so temporary index arrays stay compact
+    chunk = max(1, (1 << 18) // max(1, loc_size * n_e))
+    row_base = 0
+    for a in range(0, n_comb, chunk):
+        b = min(a + chunk, n_comb)
+        sub = subset_tab[a:b]  # (B, k)
+        nb = b - a
+        gu = sub[:, loc_u]  # (nb, loc_size, n_e)
+        gv = sub[:, loc_v]
+        ge = tri[gu, gv]  # (nb, loc_size, n_e)
+        r_idx = (row_base + np.arange(nb * loc_size, dtype=np.int64)).reshape(nb, loc_size, 1)
+        out[r_idx, ge] = loc_exp[None, :, :]
+        row_base += nb * loc_size
+    return out
+
+
+def _eval_rep_subset_sum(
+    rep_edges: np.ndarray,
+    rep_exps: np.ndarray,
+    counts: Sequence[int],
+    iu: np.ndarray,
+    ju: np.ndarray,
+    tri: np.ndarray,
+    block_atom_pools: Sequence[np.ndarray],
+    y_vec: np.ndarray,
+) -> float:
+    """Exact orbit sum on a sparse-active y vector using only the tiny active atom pools."""
+    if rep_edges.size == 0:
+        return 1.0
+    rows = expand_orbit_from_rep(
+        rep_edges, rep_exps, counts, iu, ju, tri, block_atom_pools=block_atom_pools
+    )
+    if rows.shape[0] == 0:
+        return 0.0
+    # Compute product directly in y-space (zero-safe when inactive edges are 0.0)
+    nz_cols = np.nonzero(rows.any(axis=0))[0]
+    if nz_cols.size == 0:
+        return float(rows.shape[0])
+    y_sub = y_vec[nz_cols].astype(np.float64)
+    r_sub = rows[:, nz_cols]
+    # Direct power-product over active nonzero columns (at most <= sub_N*(sub_N-1)/2)
+    # Zero entries only contribute when exponent == 0 (0**0 = 1).
+    acc = np.ones(rows.shape[0], dtype=np.float64)
+    for ci in range(nz_cols.size):
+        ec = r_sub[:, ci]
+        nz = ec > 0
+        if np.any(nz):
+            acc[nz] *= y_sub[ci] ** ec[nz]
+    return float(acc.sum())
+
+
+def compile_star_chord_from_reps(
+    counts: Sequence[int],
+    rep_offsets: np.ndarray,
+    rep_edges: np.ndarray,
+    rep_exps: np.ndarray,
+    orbit_lens: np.ndarray,
+    dtype: Any = None,
+    *,
+    skip_profitability_check: bool = True,
+) -> Optional[StarChordPlan]:
+    """Compile irreducible orbits directly from compact CSR representatives (zero flat B).
+
+    Arguments:
+        counts: Contiguous element block counts ``(M_0, ..., M_{B-1})``.
+        rep_offsets: ``(n_irr + 1,)`` int32 CSR offsets into ``rep_edges`` / ``rep_exps``.
+        rep_edges: ``(nnz,)`` int32 global upper-triangular edge indices in ``[0, N_d)``.
+        rep_exps: ``(nnz,)`` uint8 positive exponents for each active edge.
+        orbit_lens: ``(n_irr,)`` int64 exact orbit lengths.
+        dtype: Target floating dtype (``jnp.float64`` or ``jnp.float32``).
+        skip_profitability_check: When True (default for zero-materialization path),
+            compiles every Star-Chord-eligible orbit even on tiny test systems.
+    """
+    counts_t = tuple(int(c) for c in counts)
+    n_atoms = sum(counts_t)
+    n_irr = int(orbit_lens.shape[0])
+    if n_atoms < 2 or n_irr == 0:
+        return None
+
+    tri, pair_idx = _pair_layout(n_atoms)
+    n_d = n_atoms * (n_atoms - 1) // 2
+    iu, ju = np.triu_indices(n_atoms, k=1)
+    block_sizes = counts_t
+    block_of = np.repeat(np.arange(len(counts_t), dtype=np.int32), counts_t)
+
+    m_irr = int(orbit_lens.astype(np.int64).sum())
+    if not skip_profitability_check and not _star_chord_compression_is_profitable(m_irr, n_irr):
+        return None
+
+    max_irr_deg = 1
+    classic_cands: Dict[int, tuple] = {}
+    ext_cands: Dict[int, tuple] = {}
+    compiler = _SymbolicOrbitCompiler()
+
+    max_active_per_blk = [0] * len(counts_t)
+    e0_buf = np.zeros(n_d, dtype=np.uint8)
+    for slot in range(n_irr):
+        a, b = int(rep_offsets[slot]), int(rep_offsets[slot + 1])
+        re_s = rep_edges[a:b]
+        rx_s = rep_exps[a:b]
+        deg = int(rx_s.sum()) if rx_s.size else 0
+        if deg > max_irr_deg:
+            max_irr_deg = deg
+        e0_buf.fill(0)
+        if re_s.size:
+            e0_buf[re_s] = rx_s
+            atoms_s = set(iu[re_s].tolist()) | set(ju[re_s].tolist())
+            blk_cnt = defaultdict(int)
+            for at in atoms_s:
+                blk_cnt[int(block_of[at])] += 1
+            for bk, cnt in blk_cnt.items():
+                if cnt > max_active_per_blk[bk]:
+                    max_active_per_blk[bk] = cnt
+
+        olen = int(orbit_lens[slot])
+        spec = _classify_orbit(e0_buf, olen, iu, ju, block_of, block_sizes)
+        if spec is not None:
+            classic_cands[slot] = spec
+            continue
+        ext = _classify_extended_orbit(
+            e0_buf, olen, iu, ju, block_of, block_sizes, compiler
+        )
+        if ext is not None:
+            ext_cands[slot] = ext
+
+    if not classic_cands and not ext_cands:
+        return None
+
+    # ------------------------------------------------------------------
+    # Zero-memory 3-point exact FP64 verification on the FULL N x N graph:
+    #   Point 0: block-constant y_const on ALL N atoms (analytical O(1) ref)
+    #   Points 1 & 2: two independent sparse-active random y vectors on a
+    #     compact active subset per block (exact subset sum < 0.2 s, < 1 MB)
+    # ------------------------------------------------------------------
+    rng = np.random.default_rng(0x57A2C40D)
+    n_blk = len(counts_t)
+    c_mat = rng.uniform(0.35, 0.90, size=(n_blk, n_blk))
+    c_mat = 0.5 * (c_mat + c_mat.T)
+    y_const = c_mat[block_of[iu], block_of[ju]]
+
+    offsets = [sum(counts_t[:bk]) for bk in range(n_blk)]
+    # Cap active verification pool per block so subset sums stay tiny yet exercise overlaps
+    pools: List[np.ndarray] = []
+    active_mask_atoms = np.zeros(n_atoms, dtype=np.bool_)
+    for bk in range(n_blk):
+        cap = min(
+            counts_t[bk],
+            max(5, max_active_per_blk[bk] + (1 if max_active_per_blk[bk] <= 5 else 0)),
+        )
+        chosen = offsets[bk] + np.sort(rng.choice(counts_t[bk], size=cap, replace=False))
+        pools.append(chosen.astype(np.int64))
+        active_mask_atoms[chosen] = True
+
+    active_edge_mask = active_mask_atoms[iu] & active_mask_atoms[ju]
+    tests = [y_const]
+    for _ in range(2):
+        y_sp = np.zeros(n_d, dtype=np.float64)
+        y_sp[active_edge_mask] = rng.uniform(0.25, 0.95, size=int(active_edge_mask.sum()))
+        tests.append(y_sp)
+
+    all_init_slots = sorted(set(classic_cands) | set(ext_cands))
+    refs: List[Dict[int, float]] = [{}, {}, {}]
+    for slot in all_init_slots:
+        a, b = int(rep_offsets[slot]), int(rep_offsets[slot + 1])
+        re_s = rep_edges[a:b]
+        rx_s = rep_exps[a:b]
+        # Point 0: analytical O(1) reference at full N
+        prod_c = 1.0
+        for e_id, ex in zip(re_s.tolist(), rx_s.tolist()):
+            prod_c *= float(y_const[e_id]) ** ex
+        refs[0][slot] = float(orbit_lens[slot]) * prod_c
+        # Points 1 & 2: exact active-subset sum
+        for ti in (1, 2):
+            refs[ti][slot] = _eval_rep_subset_sum(
+                re_s, rx_s, counts_t, iu, ju, tri, pools, tests[ti]
+            )
+
+    is_fp32 = dtype is not None and jnp.dtype(dtype) == jnp.float32
+    max_cond_limit = _FP32_MAX_COND if is_fp32 else _FP64_MAX_COND
+
+    max_err = 0.0
+    while True:
+        candidate_saved = int(
+            sum(int(orbit_lens[s]) for s in (set(classic_cands) | set(ext_cands)))
+        )
+        consts = _build_consts(
+            classic_cands,
+            ext_cands,
+            compiler,
+            block_of,
+            pair_idx,
+            saved_monos=(0 if skip_profitability_check else candidate_saved),
+            max_irr_deg=max_irr_deg,
+        )
+        if consts is None:
+            return None
+        slots = sorted(set(classic_cands) | set(ext_cands))
+        bad = []
+        iter_max_err = 0.0
+        w_abs = None if consts.w_sparse is not None else np.abs(consts.w)
+        for ti, y in enumerate(tests):
+            feat, feat_abs = _forward_features(np, y, consts, track_bounds=True)
+            if consts.w_sparse is not None:
+                got = _eval_sparse_dir(np, feat, consts.w_sparse[0], consts.n_out, np.float64)
+                abs_got = _eval_sparse_dir(
+                    np, feat_abs, consts.w_sparse[0], consts.n_out, np.float64, use_abs=True
+                )
+            else:
+                got = feat @ consts.w
+                abs_got = feat_abs @ w_abs
+            for col, slot in enumerate(slots):
+                ref = refs[ti][slot]
+                err = abs(float(got[col]) - ref) / max(1.0, abs(ref))
+                cond = float(abs_got[col]) / max(1e-30, abs(ref))
+                cond_ok = (slot in classic_cands) or (cond <= max_cond_limit)
+                if not (err <= VERIFY_RTOL and cond_ok):
+                    bad.append(slot)
+                else:
+                    iter_max_err = max(iter_max_err, err)
+        if not bad:
+            max_err = iter_max_err
+            break
+        for slot in sorted(set(bad)):
+            classic_cands.pop(slot, None)
+            ext_cands.pop(slot, None)
+        if not classic_cands and not ext_cands:
+            return None
+
+    sc_slots = np.asarray(sorted(set(classic_cands) | set(ext_cands)), dtype=np.int32)
+    rem_slots = np.setdiff1d(np.arange(n_irr, dtype=np.int32), sc_slots)
+    stitch = np.empty(n_irr, dtype=np.int32)
+    stitch[sc_slots] = np.arange(sc_slots.size, dtype=np.int32)
+    stitch[rem_slots] = sc_slots.size + np.arange(rem_slots.size, dtype=np.int32)
+
+    family_counts: Dict[str, int] = {}
+    for slot in sc_slots.tolist():
+        name = classic_cands[slot][0] if slot in classic_cands else ext_cands[slot][0]
+        family_counts[name] = family_counts.get(name, 0) + 1
+
+    max_abs_w = float(np.max(np.abs(consts.w))) if consts.w.size else 0.0
+
+    def _to_jnp(obj: Any) -> Any:
+        if isinstance(obj, np.ndarray):
+            if np.issubdtype(obj.dtype, np.floating):
+                return jnp.asarray(obj, dtype=dtype) if dtype is not None else jnp.asarray(obj)
+            return jnp.asarray(obj)
+        if isinstance(obj, tuple):
+            return tuple(_to_jnp(x) for x in obj)
+        return obj
+
+    with jax.ensure_compile_time_eval():
+        jconsts = _Consts()
+        for name in _Consts.__slots__:
+            val = getattr(consts, name) if hasattr(consts, name) else None
+            if (
+                name == "w"
+                and consts.w_sparse is not None
+                and val is not None
+                and val.size > _SPARSE_DROP_DENSE_ELEMS
+            ):
+                setattr(jconsts, name, None)
+            elif name == "ring_layers" and val:
+                j_rings = []
+                for (lyr, wp, pa, pb), sp_p in zip(val, consts.ring_sparse):
+                    wp_j = (
+                        None
+                        if (sp_p is not None and wp is not None and wp.size > _SPARSE_DROP_DENSE_ELEMS)
+                        else _to_jnp(wp)
+                    )
+                    j_rings.append((lyr, wp_j, _to_jnp(pa), _to_jnp(pb)))
+                setattr(jconsts, name, tuple(j_rings))
+            else:
+                setattr(jconsts, name, _to_jnp(val))
+        readout_w = jconsts.w
+        readout_w_sparse_j = jconsts.w_sparse
+
+    is_gpu_plat = jax.devices()[0].platform == "gpu"
+
+    def eval_features_fn(y: jax.Array) -> jax.Array:
+        if is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y):
+            return _forward_features(
+                jnp,
+                y,
+                jconsts,
+                mm_fn=_mm_hi,
+                active_mm_fn=_mm_hi_export_safe,
+                avoid_slice=True,
+                is_gpu=is_gpu_plat,
+            )
+        return _forward_features(jnp, y, jconsts, mm_fn=_mm_hi, is_gpu=is_gpu_plat)
+
+    def eval_fn(y: jax.Array) -> jax.Array:
+        exporting = is_export_or_symbolic_tracing(y) and not has_jvp_tracer(y)
+        feat = eval_features_fn(y)
+        if readout_w_sparse_j is not None and (not exporting or readout_w is None):
+            return _apply_sparse_linear_jax(feat, readout_w_sparse_j)
+        dt = y.dtype
+        shp = y.shape[:-1]
+        w = readout_w.astype(dt) if readout_w.dtype != dt else readout_w
+        return _mm_hi(feat.reshape((-1, feat.shape[-1])), w).reshape(shp + (jconsts.n_out,))
+
+    return StarChordPlan(
+        eval_fn=eval_fn,
+        eval_features_fn=eval_features_fn,
+        _readout_w=readout_w,
+        _readout_w_sparse_j=readout_w_sparse_j,
+        _readout_w_sparse_np=consts.w_sparse,
+        _dtype=dtype,
+        max_abs_w=max_abs_w,
+        sc_slots=sc_slots,
+        rem_slots=rem_slots,
+        rem_rows=np.zeros(0, dtype=np.int64),
+        saved_monos=int(orbit_lens[sc_slots].astype(np.int64).sum()),
         stitch_perm=stitch,
         k_t=int(consts.k_t),
         p_max=int(consts.p_max),

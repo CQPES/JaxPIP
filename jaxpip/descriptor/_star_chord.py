@@ -1135,11 +1135,23 @@ def _forward_features(
 
     # On GPU in FP32 (63+ TFLOP/s SGEMM), 2-block dense m_blk_t/pmask_t SGEMM beats
     # launching separate split+reduce kernels; in FP64, on CPU, and for >=3 blocks,
-    # block-split zero-elimination wins across the board.
+    # block-split zero-elimination wins across the board. Under GPU forward-over-reverse
+    # AD (b=1 analytical Hessian), multi-block plans with internal ring layers suffer
+    # XLA HLO blowup and tiny-kernel launch overhead from split+stack/ELLPACK-JVP, so
+    # keeping dense GEMM there cuts both Hessian latency and JIT compile time (3x-6x)
+    # without altering any E / E+F / descriptor / CPU path.
+    in_gpu_jvp = is_gpu and xp is jnp and has_jvp_tracer(y)
+    has_rings = bool(c.ring_layers)
     use_blk_split = (
         (not avoid_slice)
         and (c.blk_split_pts is not None)
         and not (is_gpu and xp is jnp and dt == jnp.float32 and c.n_blocks <= 2)
+        and not (in_gpu_jvp and has_rings and c.n_blocks >= 3)
+    )
+    use_bi_blk = (
+        use_blk_split
+        and (c.bi_blk_plan is not None)
+        and not (in_gpu_jvp and has_rings)
     )
     need_S = (
         bool(c.n_hub)
@@ -1346,7 +1358,7 @@ def _forward_features(
             if (c.offdiag is not None and c.offdiag.dtype != dt)
             else c.offdiag
         )
-        if use_blk_split and c.bi_blk_plan is not None:
+        if use_bi_blk:
             Yp_rows = xp.split(Yp, c.blk_split_pts, axis=-2)
             E_rows = xp.split(E_pool, c.blk_split_pts, axis=-2)
             T_rows = xp.split(T, c.blk_split_pts, axis=-2) if T is not None else None
@@ -1430,7 +1442,11 @@ def _forward_features(
         f1_abs = None
         ring_sparse = c.ring_sparse if c.ring_sparse else (None,) * len(c.ring_layers)
         for (lyr, w_prev_raw, pa, pb), sp_prev in zip(c.ring_layers, ring_sparse):
-            use_sp_prev = (sp_prev is not None) and (not avoid_slice or w_prev_raw is None)
+            use_sp_prev = (
+                (sp_prev is not None)
+                and (not avoid_slice or w_prev_raw is None)
+                and not (in_gpu_jvp and c.n_blocks >= 3 and w_prev_raw is not None)
+            )
             if use_sp_prev:
                 if xp is np:
                     proj = _eval_sparse_dir(np, feat, sp_prev[0], sp_prev[3], dt)

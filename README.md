@@ -47,6 +47,17 @@ With `--npz` (or an output path ending in `.npz`), the basis is written as a
 compressed flat `.npz` holding `B` (uint8 exponent matrix) and `s` (int32
 segment ids); otherwise the default `.json` / `.json.gz` behavior is unchanged.
 
+Generate a Global or Centered Spoke-Chord PIP (SC-PIP) basis directly (pure
+Python + NumPy, no flat `(B, s)` allocation needed with `--reps`):
+
+```bash
+$ jaxpip scpip plan "10 8" --d-max 5 --rule hub_sc
+$ jaxpip scpip build "16 34" c16h34_d5_hub_reps.npz --d-max 5 --k-max 4 --rule hub_sc --reps
+$ jaxpip scpip build "2 1 1" fh2o_d4.npz --d-max 4 --rule connected --json
+$ jaxpip scpip plan-centered "1 30 18 30 27" --d-max 5 --k-max 4
+$ jaxpip scpip build-centered "1 30 18 30 27" hmx_d5_centered_reps.npz --d-max 5 --k-max 4
+```
+
 Compress an existing `.json`, `.json.gz`, or flat `.npz` basis (PIP, SC-PIP, or
 multi-orbit FI) into a compact zero-materialization `scpip_reps_v1` `.npz`
 archive:
@@ -129,7 +140,7 @@ descriptor = PolynomialDescriptor.from_file(
     remainder_policy="lazy",
 )
 
-# Or compile a Global SC-PIP directly from scpip_gen without writing a flat (B, s) matrix
+# Or compile a Global SC-PIP directly on the fly (built into jaxpip.basis.scpip)
 descriptor = PolynomialDescriptor.from_scpip(
     (16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0, dtype=jnp.float64
 )

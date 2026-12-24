@@ -105,12 +105,32 @@ def flatten_basis(
     return exponents, segments
 
 
+from jaxpip.basis import scpip  # noqa: E402
 from jaxpip.basis.reps import compress_basis_to_reps, compress_flat_to_reps  # noqa: E402
+from jaxpip.basis.scpip import (  # noqa: E402
+    BuildPlan,
+    GlobalSCPIPBasis,
+    OrbitRepBasis,
+    build_global_sc_pip,
+    build_orbit_reps,
+    load_reps_npz,
+    plan_global_sc_pip,
+    save_reps_npz,
+)
 
 __all__ = [
-    "load_basis",
-    "get_basis_info",
-    "flatten_basis",
+    "BuildPlan",
+    "GlobalSCPIPBasis",
+    "OrbitRepBasis",
+    "build_global_sc_pip",
+    "build_orbit_reps",
     "compress_basis_to_reps",
     "compress_flat_to_reps",
+    "flatten_basis",
+    "get_basis_info",
+    "load_basis",
+    "load_reps_npz",
+    "plan_global_sc_pip",
+    "save_reps_npz",
+    "scpip",
 ]

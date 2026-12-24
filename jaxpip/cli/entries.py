@@ -1,5 +1,87 @@
 import argparse
+import re
+import sys
 from importlib.metadata import PackageNotFoundError, version
+
+
+def _parse_scpip_schedule(text: str) -> dict[int, int]:
+    """Parse ``"2:6,3:5,4:4"`` into ``{2: 6, 3: 5, 4: 4}``."""
+    out: dict[int, int] = {}
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, v = part.split(":")
+        out[int(k)] = int(v)
+    return out
+
+
+def _fmt_bytes(n: int) -> str:
+    size = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024.0 or unit == "GiB":
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{n} B"
+
+
+def _add_scpip_global_args(parser: argparse.ArgumentParser) -> None:
+    from jaxpip.basis.scpip.filters import RULES
+
+    parser.add_argument(
+        "spec",
+        help=(
+            'Stoichiometry: element counts ("2 1 1", "2_1_1") or element '
+            'symbols ("H H O F"); same-element atoms must be contiguous'
+        ),
+    )
+    parser.add_argument(
+        "--rule",
+        default="hub_sc",
+        choices=list(RULES),
+        help="structural rule (default: hub_sc)",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--d-max", type=int, help="uniform max total degree")
+    group.add_argument(
+        "--d-max-by-k",
+        type=_parse_scpip_schedule,
+        help='degree-by-body-order schedule, e.g. "2:6,3:5,4:4"',
+    )
+    parser.add_argument(
+        "--k-max", type=int, default=None, help="max body order (with --d-max)"
+    )
+
+
+def _add_scpip_centered_args(parser: argparse.ArgumentParser) -> None:
+    from jaxpip.basis.scpip.centered import CENTERED_RULES
+
+    parser.add_argument(
+        "spec",
+        help='Cluster counts with singleton center first, e.g. "1 4 2" or "1_35_18"',
+    )
+    parser.add_argument(
+        "--rule",
+        default="connected",
+        choices=list(CENTERED_RULES),
+        help="centered structural rule (default: connected)",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--d-max", type=int, help="uniform max total degree")
+    group.add_argument(
+        "--d-max-by-k",
+        type=_parse_scpip_schedule,
+        help='degree-by-body-order schedule, e.g. "2:5,3:4,4:3"',
+    )
+    parser.add_argument(
+        "--k-max", type=int, default=None, help="max body order (with --d-max)"
+    )
+    parser.add_argument(
+        "--max-chords",
+        type=int,
+        default=None,
+        help="optional cap on rim chords (edges not incident to center 0)",
+    )
 
 
 def get_version() -> str:
@@ -135,6 +217,69 @@ def main() -> None:
         help="Write a compressed flat .npz basis (B uint8, s int32) instead of JSON",
     )
 
+    scpip_parser = subparsers.add_parser(
+        "scpip",
+        help="Global and centered Spoke-Chord PIP (SC-PIP) planner & generator",
+    )
+    scpip_sub = scpip_parser.add_subparsers(
+        dest="scpip_command",
+        required=True,
+        help="SC-PIP sub-commands",
+    )
+
+    scpip_plan = scpip_sub.add_parser(
+        "plan",
+        help="exact dry-run for a Global SC-PIP basis (N_p / N_mu / memory, no allocation)",
+    )
+    _add_scpip_global_args(scpip_plan)
+
+    scpip_build = scpip_sub.add_parser(
+        "build",
+        help="build a Global SC-PIP basis and export flat .npz, JSON, or zero-mat --reps .npz",
+    )
+    _add_scpip_global_args(scpip_build)
+    scpip_build.add_argument("out", help="output path (.npz appended if missing)")
+    scpip_build.add_argument(
+        "--reps",
+        action="store_true",
+        help=(
+            "export zero-materialization scpip_reps_v1 .npz (CSR orbit "
+            "representatives only, skipping flat (B, s) allocation)"
+        ),
+    )
+    scpip_build.add_argument(
+        "--json",
+        action="store_true",
+        help="also write JaxPIP InvariantBasis JSON (.json.gz) next to the .npz",
+    )
+    scpip_build.add_argument(
+        "--max-rows",
+        type=int,
+        default=50_000_000,
+        help="guard threshold on N_mu before flat allocation (default: 50000000)",
+    )
+    scpip_build.add_argument(
+        "--compresslevel",
+        type=int,
+        default=9,
+        choices=range(10),
+        metavar="{0..9}",
+        help="gzip compression level for --json output (default: 9)",
+    )
+
+    scpip_plan_c = scpip_sub.add_parser(
+        "plan-centered",
+        help="exact dry-run for a centered local-cluster SC-PIP basis, no allocation",
+    )
+    _add_scpip_centered_args(scpip_plan_c)
+
+    scpip_build_c = scpip_sub.add_parser(
+        "build-centered",
+        help="build zero-materialization centered_scpip_reps_v1 .npz for JaxPIPEMP",
+    )
+    _add_scpip_centered_args(scpip_build_c)
+    scpip_build_c.add_argument("out", help="output path (.npz appended if missing)")
+
     args = parser.parse_args()
 
     if args.command == "bas2json":
@@ -198,7 +343,18 @@ def main() -> None:
 
             with np.load(args.basis_file, allow_pickle=False) as z:
                 keys = z.files
-                if (
+                if "format" in keys and str(z["format"]) == "centered_scpip_reps_v1":
+                    counts = [int(c) for c in np.asarray(z["cluster_counts"]).tolist()]
+                    orbit_sizes = np.asarray(z["orbit_sizes"], dtype=np.int64)
+                    poly_deg = np.asarray(z["poly_degree"], dtype=np.uint8)
+                    basis_info = BasisInfo(
+                        num_atoms=sum(counts),
+                        num_flat_mono=int(orbit_sizes.sum()),
+                        num_poly=int(orbit_sizes.shape[0]),
+                        max_degree=int(poly_deg.max()) if poly_deg.size else 0,
+                    )
+                    print(basis_info)
+                elif (
                     ("format" in keys and str(z["format"]) == "scpip_reps_v1")
                     or ("rep_offsets" in keys and "rep_edges" in keys)
                 ):
@@ -297,6 +453,104 @@ def main() -> None:
         basis_info = get_basis_info(basis_set)
 
         print(basis_info)
+    elif args.command == "scpip":
+        from jaxpip.basis.scpip import (
+            build_centered_orbit_reps,
+            build_global_sc_pip,
+            build_orbit_reps,
+            plan_centered_sc_pip,
+            plan_global_sc_pip,
+            save_basis_json,
+            save_basis_npz,
+            save_centered_reps_npz,
+            save_reps_npz,
+        )
+
+        kwargs = dict(
+            d_max=args.d_max,
+            k_max=args.k_max,
+            d_max_by_k=args.d_max_by_k,
+            rule=args.rule,
+        )
+        try:
+            if args.scpip_command == "plan":
+                plan = plan_global_sc_pip(args.spec, **kwargs)
+                print(
+                    f"Global SC-PIP plan: rule={plan.rule}  spec={args.spec!r}  "
+                    f"N={plan.N}  N_d={plan.N_d}"
+                )
+                print(
+                    f"N_p={plan.N_p}  N_mu={plan.N_mu}  "
+                    f"B (uint8) ~ {_fmt_bytes(plan.estimated_B_bytes)}"
+                )
+                if plan.N_p > 2**31 - 1:
+                    print("warning: N_p exceeds the int32 segment-id range", file=sys.stderr)
+                for row in plan.breakdown:
+                    print(
+                        f"  k={row['k']}  stoich={row['stoichiometry']}  "
+                        f"partition={row['partition']}  n_p={row['n_p']}  "
+                        f"n_comb={row['n_comb']}  rows={row['n_rows']}"
+                    )
+            elif args.scpip_command == "plan-centered":
+                cplan = plan_centered_sc_pip(
+                    args.spec, max_chords=args.max_chords, **kwargs
+                )
+                print(
+                    f"Centered SC-PIP plan: rule={cplan.rule}  spec={args.spec!r}  "
+                    f"n_cluster={cplan.n_cluster}  n_pairs={cplan.n_pairs}  "
+                    f"max_chords={cplan.max_chords}"
+                )
+                print(
+                    f"N_p={cplan.N_p}  N_mu={cplan.N_mu}  "
+                    f"eff_degree={cplan.eff_degree}  "
+                    f"edge_idx (int32) ~ {_fmt_bytes(cplan.estimated_edge_idx_bytes)}"
+                )
+                for row in cplan.breakdown:
+                    print(
+                        f"  k={row['k']}  stoich={row['stoichiometry']}  "
+                        f"partition={row['partition']}  n_p={row['n_p']}  "
+                        f"n_comb={row['n_comb']}  rows={row['n_rows']}"
+                    )
+            elif args.scpip_command == "build-centered":
+                creps = build_centered_orbit_reps(
+                    args.spec, max_chords=args.max_chords, **kwargs
+                )
+                out_path = save_centered_reps_npz(args.out, creps)
+                print(
+                    f"saved {out_path}  (centered_scpip_reps_v1, N_p={creps.N_p}, "
+                    f"N_mu={creps.N_mu}, rule={creps.rule})"
+                )
+            else:
+                if args.reps and args.json:
+                    raise ValueError(
+                        "--reps cannot be combined with --json "
+                        "(scpip_reps_v1 avoids flat (B, s) expansion)"
+                    )
+                if args.reps:
+                    reps = build_orbit_reps(args.spec, **kwargs)
+                    npz_path = save_reps_npz(args.out, reps)
+                    print(
+                        f"saved {npz_path}  (scpip_reps_v1, N_p={reps.N_p}, "
+                        f"N_mu={reps.N_mu}, rule={reps.rule})"
+                    )
+                else:
+                    basis = build_global_sc_pip(
+                        args.spec, max_rows=args.max_rows, **kwargs
+                    )
+                    npz_path = save_basis_npz(args.out, basis)
+                    print(
+                        f"saved {npz_path}  (N_p={basis.N_p}, N_mu={basis.N_mu}, "
+                        f"rule={basis.rule})"
+                    )
+                    if args.json:
+                        json_path = re.sub(r"\.npz$", "", npz_path) + ".json.gz"
+                        json_path = save_basis_json(
+                            json_path, basis, gz=True, compresslevel=args.compresslevel
+                        )
+                        print(f"saved {json_path}  (JaxPIP InvariantBasis)")
+        except (ValueError, OverflowError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(2)
     else:
         parser.print_help()
 

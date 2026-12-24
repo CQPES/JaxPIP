@@ -376,6 +376,17 @@ class PolynomialDescriptor:
                 poly_of_orbit = getattr(obj, "poly_of_orbit", None)
             if coeff_of_orbit is None:
                 coeff_of_orbit = getattr(obj, "coeff_of_orbit", None)
+        elif rep_offsets is None and isinstance(reps_or_counts, dict):
+            d = reps_or_counts
+            counts = d["counts"] if "counts" in d else d["stoichiometry"]
+            rep_offsets = d["rep_offsets"]
+            rep_edges = d["rep_edges"]
+            rep_exps = d["rep_exps"]
+            orbit_lens = d["orbit_lens"]
+            if poly_of_orbit is None:
+                poly_of_orbit = d.get("poly_of_orbit")
+            if coeff_of_orbit is None:
+                coeff_of_orbit = d.get("coeff_of_orbit")
         else:
             counts = reps_or_counts
             if (
@@ -421,14 +432,8 @@ class PolynomialDescriptor:
         remainder_policy: Literal["lazy", "drop_unsupported", "error"] = "lazy",
         max_rem_rows: int = 2_000_000,
     ) -> "PolynomialDescriptor":
-        """Build a zero-materialization Global SC-PIP descriptor on the fly via ``scpip_gen``."""
-        try:
-            from scpip_gen import build_orbit_reps
-        except ImportError as exc:
-            raise ImportError(
-                "PolynomialDescriptor.from_scpip requires the 'scpip_gen' package "
-                "(install SC-PIP-NN or add its src/ directory to PYTHONPATH)."
-            ) from exc
+        """Build a zero-materialization Global SC-PIP descriptor on the fly via ``jaxpip.basis.scpip``."""
+        from jaxpip.basis.scpip import build_orbit_reps
 
         reps = build_orbit_reps(
             counts,

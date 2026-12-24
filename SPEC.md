@@ -58,8 +58,10 @@ JaxPIP accepts three basis representations with identical mathematical meaning:
 3. **Zero-materialization CSR orbit representatives (`scpip_reps_v1` `.npz`, `from_reps`, or `from_scpip`)**:
    - Stores one sparse canonical representative per $G$-orbit in CSR format without ever materializing the global $(M, D)$ matrix `B`.
    - `.npz` keys (`allow_pickle=False`): `format="scpip_reps_v1"`, `counts` (`int32`, contiguous element block sizes summing to $N$), `rep_offsets` (`int32`/`int64`, length $R+1$), `rep_edges` (`int32`, upper-triangular edge indices in $[0, D)$), `rep_exps` (`uint8`, positive exponents in $[1, 255]$), `orbit_lens` (`int64`, exact orbit sizes), plus optional `poly_of_orbit` (`int32`, mapping $R$ orbits to $P$ output polynomials) and `coeff_of_orbit` (`float64`, linear orbit multiplicities/weights for multi-orbit FIs).
-   - Produced directly by `scpip_gen.build_orbit_reps` / `save_reps_npz`, or losslessly compressed from any existing `.json`/`.json.gz`/flat `.npz` PIP, SC-PIP, or FI basis via `jaxpip.basis.compress_basis_to_reps` / `compress_flat_to_reps` (or `jaxpip compress`).
-4. **Pure-Python MSA generator**: `jaxpip.basis.msa.generate(atom_counts, max_degree)` reproduces MSA 2.0.1 orbit partitioning and ordering without any external binary (zero `jax` import required).
+   - Produced natively by `jaxpip.basis.scpip.build_orbit_reps` / `save_reps_npz` (or `jaxpip scpip build ... --reps`), or losslessly compressed from any existing `.json`/`.json.gz`/flat `.npz` PIP, SC-PIP, or FI basis via `jaxpip.basis.compress_basis_to_reps` / `compress_flat_to_reps` (or `jaxpip compress`).
+4. **Built-in pure-Python basis generators (zero `jax` import required)**:
+   - `jaxpip.basis.msa.generate(atom_counts, max_degree)`: reproduces MSA 2.0.1 orbit partitioning and ordering without any external binary.
+   - `jaxpip.basis.scpip` (re-exported in `jaxpip.basis`): Global SC-PIP (`plan_global_sc_pip`, `build_global_sc_pip`, `build_orbit_reps`, `save_basis_json`, `save_basis_npz`, `save_reps_npz`) and centered local-cluster SC-PIP (`plan_centered_sc_pip`, `build_centered_sc_pip`, `build_centered_orbit_reps`, `save_centered_reps_npz`), pure Python + NumPy.
 
 ### 3.1 Basis Fingerprint
 
@@ -80,7 +82,7 @@ Any change to basis content, shape, surviving orbits, or polynomial ordering alt
   - `from_file(basis_file, decay_kernel="morse", alpha=1.0, dtype=jnp.float64, *, remainder_policy="lazy", max_rem_rows=2_000_000)` (auto-dispatches `scpip_reps_v1` `.npz` through `from_reps`, flat `(B, s)` `.npz` through `from_flat`, and JSON through `load_basis`)
   - `from_flat(basis_matrix, poly_seg_ids, decay_kernel="morse", alpha=1.0, dtype=jnp.float64)`
   - `from_reps(reps_or_counts, ..., alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (accepts an `OrbitRepBasis`, a `scpip_reps_v1` dict, or raw CSR arrays; `remainder_policy` is `"lazy"`, `"drop_unsupported"`, or `"error"`)
-  - `from_scpip(stoichiometry, *, d_max=None, k_max=None, d_max_by_k=None, rule="hub_sc", alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (requires optional `scpip_gen`; calls `build_orbit_reps` directly into `from_reps`)
+  - `from_scpip(stoichiometry, d_max=None, k_max=4, rule="connected", *, d_max_by_k=None, alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (built-in via `jaxpip.basis.scpip.build_orbit_reps` directly into `from_reps`; no external package required)
   - Rejects non-floating `dtype` (`ValueError`) and unknown `decay_kernel` (`KeyError`); warns if `dtype == jnp.float64` while `jax_enable_x64` is False.
   - `__call__(xyz) -> (P,)`
   - Properties: `feature_dim -> P`, `basis_info: BasisInfo`, `kept_poly_indices` (`int32`), `dropped_orbit_indices` (`int32`), plus lazy backward-compatible `@property` accessors `basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`). On zero-materialization (`from_reps` / `from_scpip`) descriptors, accessing `basis_matrix` or `poly_seg_ids` intentionally raises `RuntimeError` to prevent accidental huge dense allocation.
@@ -101,10 +103,14 @@ Any change to basis content, shape, surviving orbits, or polynomial ordering alt
   - Uses `@jax.jit` kernels with precomputed unit factors; requesting `"hessian"` computes `(energy, forces, hessian)` in one joint pass.
 - **CLI** (`jaxpip` entry point):
   - `jaxpip gen --mol COUNTS --degree D [OUT] [--gz | --npz]`
+  - `jaxpip scpip plan SPEC [--rule hub_sc|connected|full] [--d-max D | --d-max-by-k ...] [--k-max K]`
+  - `jaxpip scpip build SPEC OUT [--rule ...] [--d-max D | --d-max-by-k ...] [--k-max K] [--reps | --json]`
+  - `jaxpip scpip plan-centered SPEC [--rule connected|hub_sc|center_hub] [--d-max D | --d-max-by-k ...] [--k-max K] [--max-chords C]`
+  - `jaxpip scpip build-centered SPEC OUT [--rule ...] [--d-max D | --d-max-by-k ...] [--k-max K] [--max-chords C]`
   - `jaxpip bas2json BAS_FILE [JSON_FILE] [--gz]`
-  - `jaxpip convert INPUT_FILE OUTPUT_FILE` (`.BAS`/`.json`/`.json.gz`/flat `.npz` -> `.json`/`.json.gz`/flat `.npz`; rejects `scpip_reps_v1` `.npz` with a clear `ValueError`)
+  - `jaxpip convert INPUT_FILE OUTPUT_FILE` (`.BAS`/`.json`/`.json.gz`/flat `.npz` -> `.json`/`.json.gz`/flat `.npz`; rejects `scpip_reps_v1` / `centered_scpip_reps_v1` `.npz` with a clear `ValueError`)
   - `jaxpip compress INPUT_FILE OUTPUT_FILE [--mol COUNTS]` (`.json`/`.json.gz`/flat `.npz` -> `scpip_reps_v1` `.npz`)
-  - `jaxpip show BASIS_FILE` (`.json`, `.json.gz`, flat `.npz`, or `scpip_reps_v1` `.npz`)
+  - `jaxpip show BASIS_FILE` (`.json`, `.json.gz`, flat `.npz`, `scpip_reps_v1` `.npz`, or `centered_scpip_reps_v1` `.npz`)
 
 ### 4.2 Checkpoint Format (`.eqx`)
 

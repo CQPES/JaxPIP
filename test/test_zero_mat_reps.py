@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 
 import jax
 
@@ -15,22 +14,9 @@ import pytest
 
 from jaxpip.basis import compress_basis_to_reps, compress_flat_to_reps
 from jaxpip.basis.msa import generate as msa_generate
+from jaxpip.basis.scpip import build_global_sc_pip, build_orbit_reps, save_reps_npz
 from jaxpip.descriptor import PolynomialDescriptor
 from jaxpip.model import PolynomialLinearModel, PolynomialNeuralNetwork
-
-# Optional scpip_gen sibling checkout for SC-PIP tests
-_SCPIP_SRC = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "SC-PIP-NN", "src")
-)
-if os.path.isdir(_SCPIP_SRC) and _SCPIP_SRC not in sys.path:
-    sys.path.insert(0, _SCPIP_SRC)
-
-try:
-    import scpip_gen  # noqa: F401
-
-    _HAS_SCPIP = True
-except ImportError:
-    _HAS_SCPIP = False
 
 
 def _random_coords(seed: int, n_atoms: int, batch: int = 0) -> jnp.ndarray:
@@ -127,11 +113,8 @@ def _assert_models_parity(
         np.testing.assert_allclose(nh_rep, nh_ref, rtol=1e-11, atol=1e-11)
 
 
-@pytest.mark.skipif(not _HAS_SCPIP, reason="scpip_gen not available")
 @pytest.mark.parametrize("decay_kernel", ["morse", "reciprocal"])
 def test_scpip_ethanol_exact_parity_and_checkpoints(tmp_path, decay_kernel):
-    from scpip_gen import build_global_sc_pip, build_orbit_reps, save_reps_npz
-
     counts = (6, 2, 1)
     flat = build_global_sc_pip(counts, d_max=5, k_max=4, rule="connected")
     reps = build_orbit_reps(counts, d_max=5, k_max=4, rule="connected")
@@ -187,11 +170,8 @@ def test_scpip_ethanol_exact_parity_and_checkpoints(tmp_path, decay_kernel):
     )
 
 
-@pytest.mark.skipif(not _HAS_SCPIP, reason="scpip_gen not available")
 def test_benzene_d6_k4_cliques_compile_losslessly(tmp_path):
     """Native 6-edge K4 contraction closes benzene d=6 completely (n_rem==0, k4_e6==5)."""
-    from scpip_gen import build_global_sc_pip, build_orbit_reps, save_reps_npz
-
     counts = (6, 6)
     flat = build_global_sc_pip(counts, d_max=6, k_max=4, rule="connected")
     reps = build_orbit_reps(counts, d_max=6, k_max=4, rule="connected")
@@ -343,10 +323,21 @@ def test_compress_full_pip_msa_exact_parity(tmp_path):
     assert os.path.getsize(reps_npz) < os.path.getsize(flat_npz)
 
     desc_rep = PolynomialDescriptor.from_file(reps_npz, alpha=2.0, dtype=jnp.float64)
+    desc_dict = PolynomialDescriptor.from_reps(
+        compress_flat_to_reps(
+            np.asarray(desc_ref.basis_matrix, dtype=np.uint8),
+            np.asarray(desc_ref.poly_seg_ids, dtype=np.int32),
+            counts=counts,
+        ),
+        alpha=2.0,
+        dtype=jnp.float64,
+    )
     assert desc_rep._plan.raw_flat_u8 is None
+    assert desc_dict._plan.basis_fingerprint() == desc_rep._plan.basis_fingerprint()
     xyz1 = _random_coords(505, 6)
     xyz_b = _random_coords(606, 6, batch=4)
     _assert_models_parity(desc_ref, desc_rep, xyz1, xyz_b, check_hessian=True)
+    _assert_models_parity(desc_ref, desc_dict, xyz1, xyz_b, check_hessian=False)
 
 
 def test_compress_multi_orbit_fi_linear_combination_parity(tmp_path):
@@ -419,7 +410,6 @@ def _check_fd_forces(nn: PolynomialNeuralNetwork, xyz: jnp.ndarray, sample_atoms
     assert max_err / max(1.0, max_scale) < 1e-6
 
 
-@pytest.mark.skipif(not _HAS_SCPIP, reason="scpip_gen not available")
 def test_c14h30_44atom_zero_materialization_d5_and_d8():
     """Live 44-atom C14H30 end-to-end: 29.3 GB (d=5) and 278 GB (d=8) flat -> zero-mat."""
     counts = (14, 30)
@@ -467,7 +457,6 @@ def test_c14h30_44atom_zero_materialization_d5_and_d8():
     _check_fd_forces(nn8, xyz, sample_atoms=[0, 20])
 
 
-@pytest.mark.skipif(not _HAS_SCPIP, reason="scpip_gen not available")
 def test_large_n_100atom_sparse_s_inc_hub_forces():
     """Verify N > 64 skips dense S_inc allocation and preserves exact forces + symmetry."""
     counts = (66, 34)  # 100 atoms (e.g. ~33 waters)

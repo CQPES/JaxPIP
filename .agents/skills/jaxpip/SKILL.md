@@ -55,6 +55,11 @@ jaxpip gen --mol 4_1 --degree 5 CH4_d5.npz --npz     # fast compressed flat (B, 
 # Convert a legacy MSA .BAS file to JaxPIP JSON
 jaxpip bas2json MOL_4_1_5.BAS CH4_d5.json.gz --gz
 
+# Generate a Global or Centered SC-PIP basis (built-in pure Python + NumPy, zero flat B with --reps)
+jaxpip scpip plan "10 8" --d-max 5 --rule hub_sc
+jaxpip scpip build "16 34" c16h34_d5_hub_reps.npz --d-max 5 --k-max 4 --rule hub_sc --reps
+jaxpip scpip build-centered "1 30 18 30 27" hmx_d5_centered_reps.npz --d-max 5 --k-max 4
+
 # Convert between .BAS, .json, .json.gz, and flat compressed .npz
 jaxpip convert CH4_d5.json.gz CH4_d5.npz
 
@@ -85,7 +90,9 @@ desc = PolynomialDescriptor.from_file(
 # s: (M,) non-decreasing contiguous segment IDs covering 0 .. P-1
 desc = PolynomialDescriptor.from_flat(B, s, decay_kernel="morse", alpha=1.0, dtype=jnp.float64)
 
-# Zero-materialization from CSR orbit reps (scpip_gen.OrbitRepBasis / dict / arrays) or direct SC-PIP
+# Zero-materialization from built-in jaxpip.basis.scpip or CSR orbit reps (OrbitRepBasis / dict / arrays)
+from jaxpip.basis.scpip import build_orbit_reps
+reps = build_orbit_reps((16, 34), d_max=5, k_max=4, rule="hub_sc")
 desc = PolynomialDescriptor.from_reps(reps, alpha=2.0, remainder_policy="lazy")
 desc = PolynomialDescriptor.from_scpip((16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0)
 

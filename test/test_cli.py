@@ -213,3 +213,53 @@ def test_compress_cli_show_and_convert_guard(capsys, tmp_path):
     # convert rejects scpip_reps_v1 with a clear ValueError (not a bare KeyError)
     with pytest.raises(ValueError, match="scpip_reps_v1"):
         run_cli(capsys, ["convert", reps_out, str(tmp_path / "out.json")])
+
+
+def test_scpip_cli_plan_build_reps_and_centered(capsys, tmp_path):
+    """jaxpip scpip {plan, build, plan-centered, build-centered} + show integration."""
+    from jaxpip.descriptor import PolynomialDescriptor
+
+    out_plan = run_cli(capsys, ["scpip", "plan", "10 8", "--d-max", "5", "--rule", "hub_sc"])
+    assert "N_p=243" in out_plan
+
+    flat_out = str(tmp_path / "fh2o_d3")
+    out_build = run_cli(
+        capsys, ["scpip", "build", "2 1 1", flat_out, "--d-max", "3", "--rule", "hub_sc", "--json"]
+    )
+    assert "N_p=38" in out_build
+    assert (tmp_path / "fh2o_d3.npz").exists()
+    assert (tmp_path / "fh2o_d3.json.gz").exists()
+    desc_flat = PolynomialDescriptor.from_file(flat_out + ".npz")
+    assert desc_flat.feature_dim == 38
+
+    # Zero-mat --reps build for 194-atom C64H130 d=5 (13.8B flat monomials -> KB)
+    reps_out = str(tmp_path / "c64h130_d5_hub")
+    out_reps = run_cli(
+        capsys,
+        ["scpip", "build", "64 130", reps_out, "--d-max", "5", "--k-max", "4", "--rule", "hub_sc", "--reps"],
+    )
+    assert "scpip_reps_v1" in out_reps
+    assert "N_p=187" in out_reps
+    assert "N_mu=6112425222" in out_reps
+    show_reps = run_cli(capsys, ["show", reps_out + ".npz"])
+    assert "num_atoms=194" in show_reps and "num_poly=187" in show_reps
+
+    # Centered plan & zero-mat build-centered + show + convert guard
+    out_cplan = run_cli(
+        capsys, ["scpip", "plan-centered", "1 30 18 30 27", "--d-max", "5", "--k-max", "4"]
+    )
+    assert "N_p=3060" in out_cplan
+    creps_out = str(tmp_path / "c132_d5")
+    out_cbuild = run_cli(
+        capsys, ["scpip", "build-centered", "1 3 2", creps_out, "--d-max", "5", "--k-max", "4"]
+    )
+    assert "centered_scpip_reps_v1" in out_cbuild
+    show_c = run_cli(capsys, ["show", creps_out + ".npz"])
+    assert "num_atoms=6" in show_c
+    with pytest.raises(ValueError, match="centered_scpip_reps_v1"):
+        run_cli(capsys, ["convert", creps_out + ".npz", str(tmp_path / "bad.json")])
+
+    # --reps cannot be combined with --json
+    with pytest.raises(SystemExit) as exc:
+        run_cli(capsys, ["scpip", "build", "2 1 1", str(tmp_path / "bad"), "--d-max", "3", "--reps", "--json"])
+    assert exc.value.code == 2

@@ -55,11 +55,14 @@ jaxpip gen --mol 4_1 --degree 5 CH4_d5.npz --npz     # fast compressed flat (B, 
 # Convert a legacy MSA .BAS file to JaxPIP JSON
 jaxpip bas2json MOL_4_1_5.BAS CH4_d5.json.gz --gz
 
-# Convert between .BAS, .json, .json.gz, and compressed .npz
+# Convert between .BAS, .json, .json.gz, and flat compressed .npz
 jaxpip convert CH4_d5.json.gz CH4_d5.npz
 
-# Inspect any .json, .json.gz, or .npz basis
-jaxpip show CH4_d5.npz
+# Compress any .json, .json.gz, or flat .npz (PIP / SC-PIP / FI) into zero-mat scpip_reps_v1 .npz
+jaxpip compress CH4_d5.json.gz CH4_d5_reps.npz
+
+# Inspect any .json, .json.gz, flat .npz, or scpip_reps_v1 .npz basis
+jaxpip show CH4_d5_reps.npz
 ```
 
 ### Python Descriptor Initialization
@@ -68,28 +71,34 @@ jaxpip show CH4_d5.npz
 import jax.numpy as jnp
 from jaxpip.descriptor import PolynomialDescriptor
 
-# From .json, .json.gz, or flat .npz (keys ('B', 's') or ('basis_matrix', 'poly_seg_ids'))
+# From .json, .json.gz, flat .npz ('B'/'s'), or zero-mat scpip_reps_v1 .npz
 desc = PolynomialDescriptor.from_file(
     "CH4_d5.npz",
     decay_kernel="morse",   # "morse" (exp(-r/alpha)) or "reciprocal" (alpha/r)
     alpha=1.0,              # runtime range parameter; never stored in basis files
     dtype=jnp.float64,
+    remainder_policy="lazy",# for scpip_reps_v1: "lazy" | "drop_unsupported" | "error"
 )
 
-# From in-memory flat arrays (skips nested-list construction; fastest for large bases)
+# From in-memory flat arrays (skips nested-list construction; fastest for flat bases)
 # B: (M, D) integer matrix in [0, 255], D = N*(N-1)/2
 # s: (M,) non-decreasing contiguous segment IDs covering 0 .. P-1
 desc = PolynomialDescriptor.from_flat(B, s, decay_kernel="morse", alpha=1.0, dtype=jnp.float64)
 
-# Or directly from the pure-Python MSA generator
+# Zero-materialization from CSR orbit reps (scpip_gen.OrbitRepBasis / dict / arrays) or direct SC-PIP
+desc = PolynomialDescriptor.from_reps(reps, alpha=2.0, remainder_policy="lazy")
+desc = PolynomialDescriptor.from_scpip((16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0)
+
+# Or directly from the pure-Python MSA generator (no jax import needed for msa.generate)
 from jaxpip.basis.msa import generate
 basis = generate((4, 1), max_degree=5)
 desc = PolynomialDescriptor(basis, alpha=1.0, decay_kernel="morse", dtype=jnp.float64)
 ```
 
 Format guidance:
-- Use `.npz` (or `from_flat`) for large bases (> 50,000 monomials): initialization is up to 30x–50x faster than parsing nested JSON.
-- `.json` / `.json.gz` and `.npz` representing the same basis produce identical descriptors, predictions, and `basis_sha256` fingerprints.
+- Use flat `.npz` (or `from_flat`) for medium/large flat bases (> 50,000 monomials): initialization is up to 30x–50x faster than parsing nested JSON.
+- Use `scpip_reps_v1` `.npz` (`from_reps`, `from_scpip`, or `jaxpip compress` / `jaxpip.basis.compress_basis_to_reps`) for huge molecules (tens to hundreds of atoms, billions–trillions of monomials) or ultra-compact FI/SC-PIP storage: Star-Chord compiles directly from orbit representatives without allocating `(M, D)`. For $N > 64$, analytical forces also skip the dense `(N, D)` incidence matrix via sparse index accumulation.
+- `.json` / `.json.gz` and flat `.npz` representing the same basis produce identical descriptors, predictions, and `basis_sha256` fingerprints. `scpip_reps_v1` `.npz` yields identical descriptors and predictions, while using a compact `reps_v1:` fingerprint (reload a `reps_v1` checkpoint with the same `*_reps.npz`).
 
 ---
 
@@ -150,7 +159,7 @@ reloaded_nn = PolynomialNeuralNetwork.from_file("CH4_d5.npz", "pipnn_pes.eqx")
 ```
 
 Notes:
-- `.eqx` checkpoints record `alpha`, `decay_kernel`, `dtype`, `basis_sha256` (and NN `hidden_layers`/`activation`). Loading with a mismatched or reordered basis raises `ValueError`. Legacy checkpoints without `basis_sha256` still load unchanged.
+- `.eqx` checkpoints record `alpha`, `decay_kernel`, `dtype`, `basis_sha256` (plus NN `hidden_layers`/`activation`, and non-default `remainder_policy`/`max_rem_rows` for zero-materialization `scpip_reps_v1` models). Loading with a mismatched or reordered basis raises `ValueError`. Legacy checkpoints without `basis_sha256` still load unchanged.
 
 ---
 
@@ -274,7 +283,8 @@ onnxsim model_ef_fp64.onnx model_ef_fp64.sim.onnx --enable-onnxruntime-optimizat
 | :--- | :--- | :--- |
 | `UserWarning: JAX x64 is not enabled` | `PolynomialDescriptor(..., dtype=jnp.float64)` created before enabling x64 | Put `jax.config.update("jax_enable_x64", True)` at the top of the script. |
 | `TypeError: unhashable type: 'jaxlib...'` on `jax.jit(model.get_energy)` | Bound method captures `model` containing non-hashable JAX arrays on `_plan` | Use `jax.jit(lambda x: model.get_energy(x))` or `@eqx.filter_jit`. |
-| `ValueError: Checkpoint basis mismatch` | Loaded basis file differs in content or orbit order from the checkpoint's `basis_sha256` | Pass the exact basis file (`.json`/`.json.gz` or equivalent `.npz`) used to save the model. |
+| `ValueError: Checkpoint basis mismatch` | Loaded basis file differs in content, orbit order, or `remainder_policy` (or mixes flat vs `scpip_reps_v1`) from the checkpoint's `basis_sha256` | Pass the exact basis file (matching `.json`/`.json.gz`/flat `.npz`, or matching `*_reps.npz`) used to save the model. |
+| `RuntimeError: ... zero-materialization ...` on `desc.basis_matrix` / `desc.poly_seg_ids` | Accessed dense flat arrays on a descriptor created via `from_reps` / `from_scpip` / `scpip_reps_v1` | Evaluate `desc(xyz)` or inspect `desc.basis_info` / `desc.kept_poly_indices` directly; never materialize flat `(B, s)` for zero-mat bases. |
 | `NotImplementedError: MLIR translation rule for primitive 'jax.numpy.exp'` | `jax2onnx` was imported before running regular JAX or a jitted wrapper was reused after `to_onnx` | Import `jax2onnx` only after regular JAX execution, and wrap exports in dedicated `@eqx.filter_jit` functions. |
 | ONNX Runtime error expecting `float` instead of `double` | Omitted `enable_double_precision=True` in `jax2onnx.to_onnx` | Always pass `enable_double_precision=True` for FP64 models and `c_api`. |
 | GPU memory pressure during mixed workloads / benchmarks | JAX preallocates ~75% GPU VRAM by default | Set `XLA_PYTHON_CLIENT_PREALLOCATE=false` in the environment. |

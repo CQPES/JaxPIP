@@ -188,12 +188,13 @@ def test_scpip_ethanol_exact_parity_and_checkpoints(tmp_path, decay_kernel):
 
 
 @pytest.mark.skipif(not _HAS_SCPIP, reason="scpip_gen not available")
-def test_lazy_remainder_and_policies_on_benzene_d6():
-    from scpip_gen import build_global_sc_pip, build_orbit_reps
+def test_lazy_remainder_and_policies_on_benzene_d6(tmp_path):
+    from scpip_gen import build_global_sc_pip, build_orbit_reps, save_reps_npz
 
     counts = (6, 6)
     flat = build_global_sc_pip(counts, d_max=6, k_max=4, rule="connected")
     reps = build_orbit_reps(counts, d_max=6, k_max=4, rule="connected")
+    reps_path = save_reps_npz(str(tmp_path / "benzene_d6_reps.npz"), reps)
 
     desc_flat = PolynomialDescriptor.from_flat(flat.B, flat.s, alpha=2.5, dtype=jnp.float64)
     desc_lazy = PolynomialDescriptor.from_reps(
@@ -218,6 +219,34 @@ def test_lazy_remainder_and_policies_on_benzene_d6():
     p_flat = np.asarray(desc_flat(xyz1))
     p_drop = np.asarray(desc_drop(xyz1))
     np.testing.assert_allclose(p_drop, p_flat[desc_drop.kept_poly_indices], rtol=1e-12, atol=1e-12)
+
+    # Checkpoint save + reload preserves remainder_policy="drop_unsupported" automatically
+    nn_drop = PolynomialNeuralNetwork(desc_drop, hidden_layers=[12, 12], key=jax.random.PRNGKey(13))
+    nn_path = nn_drop.save(str(tmp_path / "benz_drop_nn.eqx"))
+    nn_reloaded = PolynomialNeuralNetwork.from_file(reps_path, nn_path)
+    assert nn_reloaded.descriptor.feature_dim == desc_drop.feature_dim
+    assert nn_reloaded.descriptor._plan.remainder_policy == "drop_unsupported"
+    np.testing.assert_allclose(
+        np.asarray(nn_reloaded.get_energy(xyz1)),
+        np.asarray(nn_drop.get_energy(xyz1)),
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    with pytest.raises(ValueError, match="Checkpoint basis mismatch"):
+        PolynomialNeuralNetwork.from_file(reps_path, nn_path, remainder_policy="lazy")
+
+    lin_drop = PolynomialLinearModel(
+        desc_drop, coeffs=jnp.linspace(-0.02, 0.02, desc_drop.feature_dim, dtype=jnp.float64)
+    )
+    lin_path = lin_drop.save(str(tmp_path / "benz_drop_lin.eqx"))
+    lin_reloaded = PolynomialLinearModel.from_file(reps_path, lin_path)
+    assert lin_reloaded.descriptor.feature_dim == desc_drop.feature_dim
+    np.testing.assert_allclose(
+        np.asarray(lin_reloaded.get_energy(xyz1)),
+        np.asarray(lin_drop.get_energy(xyz1)),
+        rtol=1e-13,
+        atol=1e-13,
+    )
 
     # remainder_policy="error" raises ValueError
     with pytest.raises(ValueError, match="not covered by Star-Chord"):

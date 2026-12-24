@@ -67,6 +67,28 @@ def main() -> None:
         help="Output basis file (.json, .json.gz, or .npz)",
     )
 
+    compress_parser = subparsers.add_parser(
+        "compress",
+        help="Compress a .json, .json.gz, or flat .npz basis into scpip_reps_v1 .npz",
+    )
+
+    compress_parser.add_argument(
+        "input_file",
+        help="Input basis file (.json, .json.gz, or flat .npz)",
+    )
+
+    compress_parser.add_argument(
+        "output_file",
+        help="Output scpip_reps_v1 .npz path (.npz appended if missing)",
+    )
+
+    compress_parser.add_argument(
+        "--mol",
+        default=None,
+        metavar="COUNTS",
+        help="Optional contiguous element counts, e.g. --mol 10_8 (inferred if omitted)",
+    )
+
     show_parser = subparsers.add_parser(
         "show",
         help="Show JaxPIP basis info",
@@ -146,6 +168,24 @@ def main() -> None:
         )
 
         print(f"Converted JaxPIP basis: {args.output_file}")
+        print(basis_info)
+    elif args.command == "compress":
+        from jaxpip.basis import compress_basis_to_reps
+
+        counts = (
+            [int(x) for x in args.mol.replace(",", "_").split("_")]
+            if args.mol is not None
+            else None
+        )
+        target_path = args.output_file
+        if not target_path.endswith(".npz"):
+            target_path += ".npz"
+        basis_info = compress_basis_to_reps(
+            src_path=args.input_file,
+            dst_path=target_path,
+            counts=counts,
+        )
+        print(f"Compressed JaxPIP basis (scpip_reps_v1): {target_path}")
         print(basis_info)
     elif args.command == "show":
         if args.basis_file.endswith(".npz"):

@@ -175,3 +175,41 @@ def test_convert_all_formats_and_roundtrips(capsys, tmp_path):
         run_cli(capsys, ["convert", str(tmp_path / "x.txt"), npz_from_bas])
     with pytest.raises(ValueError, match="Unsupported output basis format"):
         run_cli(capsys, ["convert", npz_from_bas, str(tmp_path / "x.npy")])
+
+
+def test_compress_cli_show_and_convert_guard(capsys, tmp_path):
+    """compress writes scpip_reps_v1 .npz, show inspects it, convert rejects it cleanly."""
+    import numpy as np
+
+    from jaxpip.descriptor import PolynomialDescriptor
+
+    flat_npz = str(tmp_path / "MOL_3_1_4.npz")
+    run_cli(capsys, ["gen", "--mol", "3_1", "--degree", "4", "--npz", flat_npz])
+
+    reps_out = str(tmp_path / "MOL_3_1_4_reps.npz")
+    out = run_cli(capsys, ["compress", flat_npz, reps_out])
+    assert "scpip_reps_v1" in out
+    assert "num_atoms=4" in out
+
+    # Explicit --mol and auto-appended .npz suffix
+    reps_out2 = str(tmp_path / "MOL_3_1_4_reps_mol")
+    out2 = run_cli(capsys, ["compress", flat_npz, reps_out2, "--mol", "3_1"])
+    assert (tmp_path / "MOL_3_1_4_reps_mol.npz").exists()
+    assert "num_atoms=4" in out2
+
+    show_out = run_cli(capsys, ["show", reps_out])
+    assert "num_atoms=4" in show_out
+
+    desc_flat = PolynomialDescriptor.from_file(flat_npz)
+    desc_reps = PolynomialDescriptor.from_file(reps_out)
+    xyz = np.array(
+        [[0.0, 0.0, 0.0], [1.2, 0.1, 0.0], [0.2, 1.3, 0.1], [-0.3, 0.2, 1.4]],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(
+        np.asarray(desc_reps(xyz)), np.asarray(desc_flat(xyz)), rtol=1e-12, atol=1e-12
+    )
+
+    # convert rejects scpip_reps_v1 with a clear ValueError (not a bare KeyError)
+    with pytest.raises(ValueError, match="scpip_reps_v1"):
+        run_cli(capsys, ["convert", reps_out, str(tmp_path / "out.json")])

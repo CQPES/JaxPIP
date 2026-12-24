@@ -17,14 +17,14 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 1. **Preserve Public API & Checkpoint Compatibility**
    - Keep `PolynomialDescriptor`, `PolynomialLinearModel`, `PolynomialNeuralNetwork`, `FeatureScaler`, `ISRU`, `JaxPIPCalculator`, `jaxpip.basis`, CLI commands, and `c_api/jaxpip.h` backward-compatible.
    - Never alter the Equinox PyTree leaf layout of `PolynomialLinearModel`, `PolynomialNeuralNetwork`, or `FeatureScaler`. Legacy `.eqx` checkpoints without `basis_sha256` must keep loading cleanly.
-   - Keep `PolynomialDescriptor.basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`) working as lazy `@property` accessors.
+   - Keep `PolynomialDescriptor.basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`) working as lazy `@property` accessors on flat/JSON plans, and keep the intentional `RuntimeError` guard on zero-materialization (`from_reps` / `from_scpip`) plans so callers never accidentally expand gigabyte dense matrices.
 2. **Pin `Precision.HIGHEST` Everywhere**
    - Every JAX matmul, dot product, and einsum must use `_mm_hi(...)` or explicit `precision=jax.lax.Precision.HIGHEST` so NVIDIA Tensor Core GPUs never silently downgrade FP32 to 10-bit TF32.
    - Use `_mm_hi` (calling the pre-monkeypatch `_ORIG_JNP_MATMUL`) rather than bare `jnp.matmul` so `jax2onnx`'s `JnpMatmulPlugin` cannot break `vmap` or reverse-mode AD.
 3. **Prevent JAX Tracer Leaks in Lazy Caches**
    - Wrap any lazy creation of cached JAX arrays (such as `eval_irred_pure_fn`, `basis_matrix`, `poly_seg_ids`, or compiled Star-Chord constants) inside `with jax.ensure_compile_time_eval():`.
 4. **Keep All Backends Exact & Transform-Complete**
-   - Any algebraic rewrite must be verified exact at compile time (integer checks for invariant-ring steps; 2-point FP64 `rtol <= 1e-13` identity check for Star-Chord orbits) with seamless fallback on rejection.
+   - Any algebraic rewrite must be verified exact at compile time (integer checks for invariant-ring steps; 2-point FP64 `rtol <= 1e-13` check for flat Star-Chord orbits; 3-point zero-memory FP64 `rtol <= 1e-12` check for `from_reps` Star-Chord orbits) with seamless fallback on rejection.
    - All evaluation paths must work under `jax.jit`, `jax.vmap`, `jax.value_and_grad`, `jax.jacfwd` (including nested `BatchTracer(JVPTracer)` in `jacfwd(vmap)`), `jax.hessian`, `eqx.filter_value_and_grad`, and strict FP64 `jax2onnx` export.
 5. **Respect GPU / Pallas Hardware Rules**
    - Always pass `backend="triton"` to `pl.pallas_call` (do not fall back to Hopper `mosaic_gpu`, which rejects `f64` on Ada GPUs).
@@ -54,18 +54,19 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 ├── pyproject.toml                    # Package metadata, deps, extras, CLI entry point
 ├── jaxpip/
 │   ├── basis/
-│   │   ├── __init__.py               # load_basis, get_basis_info, flatten_basis
-│   │   └── msa.py                    # Pure-Python MSA 2.0.1 basis generator
-│   ├── cli/entries.py                # `jaxpip` CLI: gen, bas2json, convert, show
+│   │   ├── __init__.py               # load_basis, get_basis_info, flatten_basis, compress_*_to_reps
+│   │   ├── msa.py                    # Pure-Python MSA 2.0.1 basis generator (zero jax import)
+│   │   └── reps.py                   # Lossless PIP/SC-PIP/FI -> scpip_reps_v1 CSR compressor
+│   ├── cli/entries.py                # `jaxpip` CLI: gen, bas2json, convert, compress, show
 │   ├── descriptor/
-│   │   ├── polynomial_descriptor.py  # PolynomialDescriptor (JSON, .npz, from_flat)
+│   │   ├── polynomial_descriptor.py  # PolynomialDescriptor (JSON, flat .npz, from_flat, from_reps, from_scpip)
 │   │   ├── _validation.py            # Basis validation and exact orbit hashing
 │   │   ├── _backends.py              # Tracing, HIGHEST matmul, XLA/scan evaluators
 │   │   ├── _ring.py                  # Exact sparse invariant-ring reduction
 │   │   ├── _pallas.py                # Pallas-Triton and adaptive GPU routing
 │   │   ├── _star_chord_symbolic.py   # Atom blocks and symbolic orbit compiler
-│   │   ├── _star_chord.py            # Contraction constants, evaluator, and compiler
-│   │   ├── _plan.py                  # CompiledBasisPlan orchestration and AD
+│   │   ├── _star_chord.py            # Contraction constants, sparse readout, flat & from_reps compilers
+│   │   ├── _plan.py                  # CompiledBasisPlan orchestration, tiling, sparse N>64 forces & AD
 │   │   └── kernel.py                 # Reference Morse / reciprocal kernels (HIGHEST precision)
 │   ├── model/
 │   │   ├── linear.py                 # PolynomialLinearModel + .eqx save/from_file
@@ -73,7 +74,7 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 │   │   └── activation.py             # ISRU activation
 │   ├── interface/calculator.py       # ASE JaxPIPCalculator (energy, forces, joint hessian)
 │   ├── types/descriptor.py           # BasisInfo, InvariantBasis
-│   └── utils/converter.py            # MSA .BAS -> JSON converter
+│   └── utils/converter.py            # .BAS / .json / .json.gz / flat .npz converter
 ├── c_api/
 │   ├── jaxpip.h                      # C/C++ header (init / eval / finalize)
 │   ├── jaxpip_ort.cpp                # ONNX Runtime double-precision backend
@@ -84,9 +85,11 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
     ├── conftest.py                   # x64 setup, water oracle fixtures
     ├── test_basis.py                 # Basis I/O and metadata tests
     ├── test_basis_msa.py             # Pure-Python MSA generator oracle tests
-    ├── test_cli.py                   # CLI gen/show/npz roundtrip tests
+    ├── test_cli.py                   # CLI gen/show/convert/compress roundtrip tests
     ├── test_descriptor.py            # Descriptor invariance, kernels, AD tests
     ├── test_models.py                # Linear/NN forces, Hessian, save/load, batching
+    ├── test_invariant_ring_guards.py # Invariant-ring & readout memory/FLOP safety guards
+    ├── test_zero_mat_reps.py         # Zero-mat from_reps/from_scpip, FI compression, N>64 sparse forces
     └── test_inference_optimization.py# Ring, Star-Chord, 1-wave, .npz, precision, leaks, FP64 ONNX
 ```
 

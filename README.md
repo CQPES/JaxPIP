@@ -47,7 +47,15 @@ With `--npz` (or an output path ending in `.npz`), the basis is written as a
 compressed flat `.npz` holding `B` (uint8 exponent matrix) and `s` (int32
 segment ids); otherwise the default `.json` / `.json.gz` behavior is unchanged.
 
-Show basis information (`.json`, `.json.gz`, or `.npz`):
+Compress an existing `.json`, `.json.gz`, or flat `.npz` basis (PIP, SC-PIP, or
+multi-orbit FI) into a compact zero-materialization `scpip_reps_v1` `.npz`
+archive:
+
+```bash
+$ jaxpip compress /path/to/basis.json.gz /path/to/basis_reps.npz [--mol 10_8]
+```
+
+Show basis information (`.json`, `.json.gz`, flat `.npz`, or `scpip_reps_v1` `.npz`):
 
 ```bash
 $ jaxpip show [/path/to/jaxpip.json | /path/to/jaxpip.json.gz | /path/to/basis.npz]
@@ -96,6 +104,31 @@ A flat `(B, s)` basis already in memory can be consumed with
 # B: (M, D) integer exponent matrix, values in [0, 255], D = N * (N - 1) / 2
 # s: (M,) non-decreasing segment ids covering 0 .. P - 1 contiguously
 descriptor = PolynomialDescriptor.from_flat(B, s, alpha=1.0, dtype=jnp.float64)
+```
+
+For large molecules (tens to hundreds of atoms, where a flat `(B, s)` matrix
+would exceed RAM/disk), JaxPIP also supports zero-materialization CSR orbit
+representatives (`scpip_reps_v1` `.npz`):
+
+```python
+from jaxpip.basis import compress_basis_to_reps
+
+# Compress an existing PIP / SC-PIP / FI basis into scpip_reps_v1 .npz (lossless)
+compress_basis_to_reps("basis.json.gz", "basis_reps.npz")
+
+# Load directly via from_file (auto-detects scpip_reps_v1)
+# remainder_policy: "lazy" (default), "drop_unsupported", or "error"
+descriptor = PolynomialDescriptor.from_file(
+    "basis_reps.npz",
+    alpha=1.0,
+    dtype=jnp.float64,
+    remainder_policy="lazy",
+)
+
+# Or compile a Global SC-PIP directly from scpip_gen without writing a flat (B, s) matrix
+descriptor = PolynomialDescriptor.from_scpip(
+    (16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0, dtype=jnp.float64
+)
 ```
 
 ```python
@@ -164,10 +197,14 @@ network = PolynomialNeuralNetwork.from_file(
 ```
 
 Checkpoint loading reconstructs the descriptor from the saved `alpha`,
-`decay_kernel`, and `dtype` values, then restores the fitted parameters.
-New checkpoints also record a `basis_sha256` fingerprint of the basis; loading
-verifies it against the supplied basis file and raises `ValueError` on a
-mismatch. Older checkpoints without the field still load unchanged.
+`decay_kernel`, and `dtype` values (plus non-default `remainder_policy` /
+`max_rem_rows` for zero-materialization `scpip_reps_v1` models), then restores
+the fitted parameters. New checkpoints also record a `basis_sha256` fingerprint
+of the basis; loading verifies it against the supplied basis file and raises
+`ValueError` on a mismatch. Older checkpoints without the field still load
+unchanged. Note that `.json`/`.json.gz` and flat `.npz` share the same
+`basis_sha256`, while `scpip_reps_v1` `.npz` uses a compact representative-level
+fingerprint (`reps_v1:...`) without materializing `B`.
 
 ### ASE Interface
 

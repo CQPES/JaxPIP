@@ -59,6 +59,12 @@ class PolynomialLinearModel(eqx.Module):
             "dtype": jnp.dtype(self.dtype).name,
             "basis_sha256": self.descriptor._plan.basis_fingerprint(),
         }
+        plan = self.descriptor._plan
+        if plan.raw_flat_u8 is None:
+            if plan.remainder_policy not in (None, "lazy"):
+                hyperparams["remainder_policy"] = plan.remainder_policy
+            if plan.max_rem_rows is not None and plan.max_rem_rows != 2_000_000:
+                hyperparams["max_rem_rows"] = int(plan.max_rem_rows)
 
         with open(model_file, "wb") as f:
             f.write((json.dumps(hyperparams) + "\n").encode("utf-8"))
@@ -71,6 +77,9 @@ class PolynomialLinearModel(eqx.Module):
         cls,
         basis_file: str,
         model_file: str,
+        *,
+        remainder_policy: Optional[str] = None,
+        max_rem_rows: Optional[int] = None,
     ) -> "PolynomialLinearModel":
         basis_file = os.path.abspath(basis_file)
         model_file = os.path.abspath(model_file)
@@ -78,11 +87,23 @@ class PolynomialLinearModel(eqx.Module):
         with open(model_file, "rb") as f:
             hyperparams = json.loads(f.readline().decode("utf-8"))
 
+            eff_policy = (
+                remainder_policy
+                if remainder_policy is not None
+                else hyperparams.get("remainder_policy", "lazy")
+            )
+            eff_max_rem = (
+                max_rem_rows
+                if max_rem_rows is not None
+                else hyperparams.get("max_rem_rows", 2_000_000)
+            )
             descriptor = PolynomialDescriptor.from_file(
                 basis_file=basis_file,
                 alpha=hyperparams.get("alpha", 1.0),
                 decay_kernel=hyperparams.get("decay_kernel", "morse"),
                 dtype=jnp.dtype(hyperparams.get("dtype", "float64")),
+                remainder_policy=eff_policy,
+                max_rem_rows=eff_max_rem,
             )
 
             saved_sha256 = hyperparams.get("basis_sha256")

@@ -645,6 +645,8 @@ class CompiledBasisPlan:
         self._rep_poly_agg = None
         self._rep_fingerprint_payload = None
         self.counts: Optional[Tuple[int, ...]] = None
+        self.remainder_policy: Optional[str] = None
+        self.max_rem_rows: Optional[int] = None
         self.dropped_orbit_indices = np.zeros(0, dtype=np.int32)
         self.kept_poly_indices = np.arange(raw_num_poly, dtype=np.int32)
         # Lazily computed SHA-256 of the raw basis; None until save()/from_file() asks.
@@ -835,6 +837,8 @@ class CompiledBasisPlan:
         if not isinstance(max_rem_rows, (int, np.integer)) or int(max_rem_rows) < 0:
             raise ValueError(f"max_rem_rows must be a non-negative int, got {max_rem_rows!r}")
         max_rem_rows = int(max_rem_rows)
+        self.remainder_policy = remainder_policy
+        self.max_rem_rows = max_rem_rows
 
         alpha_val = _validate_alpha(alpha)
         self.alpha = alpha_val

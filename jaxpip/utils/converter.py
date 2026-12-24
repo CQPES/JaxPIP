@@ -60,6 +60,15 @@ def _load_flat_npz(npz_file: str) -> tuple[np.ndarray, np.ndarray]:
 
     with np.load(npz_file, allow_pickle=False) as z:
         keys = z.files
+        if (
+            ("format" in keys and str(z["format"]) == "scpip_reps_v1")
+            or ("rep_offsets" in keys and "rep_edges" in keys)
+        ):
+            raise ValueError(
+                f"{npz_file!r} is a zero-materialization scpip_reps_v1 archive "
+                "and cannot be converted as a flat (B, s) basis. Load it directly "
+                "with PolynomialDescriptor.from_file(...) or inspect it with 'jaxpip show'."
+            )
         b_key = "B" if "B" in keys else "basis_matrix"
         s_key = "s" if "s" in keys else "poly_seg_ids"
         if b_key not in keys or s_key not in keys:

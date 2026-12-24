@@ -52,6 +52,7 @@ from jaxpip.descriptor._star_chord_symbolic import (
     _canon_2hub_key,
     _canon_pattern,
     _classify_extended_orbit,
+    _classify_k4_clique,
     _classify_orbit,
     _column_swap,
     _expand_star_terms,
@@ -114,6 +115,8 @@ class _Consts:
         "bi_blk_plan", "bi_blk_gather",
         # Incremental ring product layers: list of (lyr, w_prev, pa, pb)
         "ring_layers", "ring_sparse",
+        # Zero-cancellation 6-edge K_4 clique groups: (b0, b1, b2, b3, s2, c12, c23, chunk_i, c31_subs)
+        "k4_groups", "k4_blk_idx", "k4_sel_t",
         # Final linear readout
         "w", "w_sparse", "n_out", "n_feat_all",
         "peak_elems_per_frame",
@@ -376,6 +379,7 @@ def _build_consts(
     pair_idx: np.ndarray,
     saved_monos: int = 0,
     max_irr_deg: int = 0,
+    k4_cands: Optional[Dict[int, Tuple[str, Tuple[int, ...], Tuple[int, int, int], float, int]]] = None,
 ) -> Optional[_Consts]:
     n_blocks = int(block_of.max()) + 1
     n_atoms = int(pair_idx.shape[0])
@@ -407,8 +411,10 @@ def _build_consts(
         c.blk_slices = None
         c.blk_split_pts = None
     c.has_extended = bool(ext_cands)
+    if k4_cands is None:
+        k4_cands = {}
 
-    slots = sorted(set(classic_cands) | set(ext_cands))
+    slots = sorted(set(classic_cands) | set(ext_cands) | set(k4_cands))
     col_of = {s: i for i, s in enumerate(slots)}
     c.n_out = len(slots)
 
@@ -517,6 +523,9 @@ def _build_consts(
                         p_max = max(p_max, wg[1][0], wg[1][1], wg[3])
                 _reg_cav(L)
                 _reg_cav(R)
+
+    for _, _, _, _, max_p in k4_cands.values():
+        p_max = max(p_max, max_p)
 
     c.p_max = p_max
     c.offdiag = (
@@ -1061,6 +1070,57 @@ def _build_consts(
 
     c.ring_layers = tuple(ring_layers)
     c.ring_sparse = tuple(_compile_sparse_linear(wp) for _, wp, _, _ in ring_layers)
+
+    # 4b. Compile zero-cancellation 6-edge K_4 clique feature groups (appended after ring_layers).
+    k4_feat_offset = cur_feat_len
+    k4_feat_map: Dict[Tuple[Tuple[int, ...], Tuple[int, int, int]], int] = {}
+    k4_groups_list = []
+    k4_peak_elems = 0
+    if k4_cands:
+        blk_sizes_arr = np.bincount(block_of, minlength=n_blocks).astype(np.int64)
+        by_core: Dict[Tuple[int, ...], set] = defaultdict(set)
+        for _, core_key, outer_key, _, _ in k4_cands.values():
+            by_core[core_key].add(outer_key)
+        for core_key in sorted(by_core):
+            b0, b1, b2, b3, s2, c12, c23 = core_key
+            m0 = int(blk_sizes_arr[b0])
+            m1 = int(blk_sizes_arr[b1])
+            m2 = int(blk_sizes_arr[b2])
+            m3 = int(blk_sizes_arr[b3])
+            chunk_i = max(1, 32_768 // max(1, m1 * m3))
+            mc_max = min(m0, chunk_i)
+            k4_peak_elems = max(k4_peak_elems, mc_max * (m2 * m3 + 2 * m1 * m3))
+            by_c31: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+            for s1, s3, c31 in sorted(by_core[core_key]):
+                by_c31[c31].append((s1, s3))
+            c31_subs = []
+            for c31 in sorted(by_c31):
+                pairs_0 = []
+                for s1, s3 in by_c31[c31]:
+                    k4_feat_map[(core_key, (s1, s3, c31))] = cur_feat_len
+                    cur_feat_len += 1
+                    pairs_0.append((s1 - 1, s3 - 1))
+                c31_subs.append((c31 - 1, tuple(pairs_0)))
+            k4_groups_list.append(
+                (b0, b1, b2, b3, s2 - 1, c12 - 1, c23 - 1, chunk_i, tuple(c31_subs))
+            )
+        c.k4_groups = tuple(k4_groups_list)
+        blk_indices = tuple(
+            np.flatnonzero(block_of == b).astype(np.int32) for b in range(n_blocks)
+        )
+        c.k4_blk_idx = None if c.blk_slices is not None else blk_indices
+        # Export-safe 0/1 transpose selector matrices (N, M_b) used only when avoid_slice=True.
+        sel_t = []
+        for idx_b in blk_indices:
+            mat = np.zeros((n_atoms, int(idx_b.size)), dtype=np.float64)
+            mat[idx_b, np.arange(idx_b.size)] = 1.0
+            sel_t.append(np.ascontiguousarray(mat))
+        c.k4_sel_t = tuple(sel_t)
+    else:
+        c.k4_groups = ()
+        c.k4_blk_idx = None
+        c.k4_sel_t = None
+
     c.n_feat_all = cur_feat_len
 
     # 5. Assemble final unified linear readout W of shape (cur_feat_len, n_out).
@@ -1083,6 +1143,9 @@ def _build_consts(
         col = col_of[slot]
         for sym, wt in sd.items():
             w[sym_to_feat_idx[sym], col] += wt * inv_aut
+    for slot in sorted(k4_cands):
+        _, core_key, outer_key, inv_aut, _ = k4_cands[slot]
+        w[k4_feat_map[(core_key, outer_key)], col_of[slot]] += inv_aut
 
     c.w = np.ascontiguousarray(w)
     c.w_sparse = _compile_sparse_linear(c.w)
@@ -1091,6 +1154,7 @@ def _build_consts(
         (c.p_max + c.k_t + c.n_cav_pool + c.n_pair) * n2
         + (c.n_bi_L * n2) // max(1, n_blocks)
         + c.n_hub * n_atoms
+        + k4_peak_elems
         + c.n_feat_all * 2
         + c.n_out
     )
@@ -1435,8 +1499,12 @@ def _forward_features(
             )
             feats.append(B_mat if c.bi_all_used else B_mat[..., c.bi_used])
 
-    feat = feats[0] if len(feats) == 1 else xp.concatenate(feats, axis=-1)
-    bounds = np.abs(feat) if track_bounds else None
+    feat = (
+        None
+        if not feats
+        else (feats[0] if len(feats) == 1 else xp.concatenate(feats, axis=-1))
+    )
+    bounds = np.abs(feat) if (track_bounds and feat is not None) else None
 
     if c.ring_layers:
         f1 = None
@@ -1483,6 +1551,94 @@ def _forward_features(
                     prod_abs = f1_abs[..., pa] * fp_abs[..., pb]
                     bounds = np.concatenate([bounds, prod_abs], axis=-1)
             feat = xp.concatenate([feat, prod], axis=-1)
+
+    if c.k4_groups:
+        def _k4_blk(arr_p, bi: int, bj: int):
+            if avoid_slice:
+                # Slice-free 2D constant-RHS projection so reverse-mode AD never emits lax.pad
+                # on symbolic dynamic-batch ONNX exports.
+                pi_t = c.k4_sel_t[bi]
+                pj_t = c.k4_sel_t[bj]
+                pi_t = pi_t.astype(dt) if pi_t.dtype != dt else pi_t
+                pj_t = pj_t.astype(dt) if pj_t.dtype != dt else pj_t
+                mi = int(pi_t.shape[1])
+                mj = int(pj_t.shape[1])
+                tmp = _mm(
+                    xp, arr_p.reshape((-1, n_atoms)), pj_t, prec, mm_fn
+                ).reshape(shp + (n_atoms, mj))
+                out = _mm(
+                    xp,
+                    xp.swapaxes(tmp, -1, -2).reshape((-1, n_atoms)),
+                    pi_t,
+                    prec,
+                    mm_fn,
+                ).reshape(shp + (mj, mi))
+                return xp.swapaxes(out, -1, -2)
+            if c.blk_slices is not None:
+                si, ei = c.blk_slices[bi]
+                sj, ej = c.blk_slices[bj]
+                return arr_p[..., si:ei, sj:ej]
+            return arr_p[..., c.k4_blk_idx[bi], :][..., :, c.k4_blk_idx[bj]]
+
+        k4_parts = []
+        for b0, b1, b2, b3, s2_i, c12_i, c23_i, chunk_i, c31_subs in c.k4_groups:
+            C12 = _k4_blk(powers[c12_i], b1, b2)  # (..., M1, M2)
+            C23 = _k4_blk(powers[c23_i], b2, b3)  # (..., M2, M3)
+            Y02_all = _k4_blk(powers[s2_i], b0, b2)  # (..., M0, M2)
+            m0 = int(Y02_all.shape[-2])
+            m1 = int(C12.shape[-2])
+            m2 = int(C12.shape[-1])
+            m3 = int(C23.shape[-1])
+            eff_chunk = m0 if avoid_slice else chunk_i
+
+            c31_mats = {
+                c31_i: _k4_blk(powers[c31_i], b1, b3)
+                for c31_i, _ in c31_subs
+            }
+            y01_cache = {}
+            y03_cache = {}
+            for _, pairs in c31_subs:
+                for s1_i, s3_i in pairs:
+                    if s1_i not in y01_cache:
+                        y01_cache[s1_i] = _k4_blk(powers[s1_i], b0, b1)
+                    if s3_i not in y03_cache:
+                        y03_cache[s3_i] = _k4_blk(powers[s3_i], b0, b3)
+
+            accs = None
+            for i0 in range(0, m0, eff_chunk):
+                i1 = min(m0, i0 + eff_chunk)
+                mc = i1 - i0
+                Y02 = Y02_all if (i0 == 0 and i1 == m0) else Y02_all[..., i0:i1, :]
+                G = Y02[..., :, :, None] * C23[..., None, :, :]  # (..., mc, M2, M3)
+                G_2d = xp.swapaxes(G, -3, -2).reshape(shp + (m2, mc * m3))
+                M_2d = _mm(xp, C12, G_2d, prec, t_mm)  # (..., M1, mc * M3)
+                M_ch = xp.swapaxes(
+                    M_2d.reshape(shp + (m1, mc, m3)), -3, -2
+                )  # (..., mc, M1, M3)
+
+                chunk_vals = []
+                for c31_i, pairs in c31_subs:
+                    MC = M_ch * c31_mats[c31_i][..., None, :, :]
+                    u_cache = {}
+                    for s1_i, s3_i in pairs:
+                        u_l = u_cache.get(s1_i)
+                        if u_l is None:
+                            Y01_full = y01_cache[s1_i]
+                            Y01 = Y01_full if (i0 == 0 and i1 == m0) else Y01_full[..., i0:i1, :]
+                            u_l = xp.sum(Y01[..., :, :, None] * MC, axis=-2)
+                            u_cache[s1_i] = u_l
+                        Y03_full = y03_cache[s3_i]
+                        Y03 = Y03_full if (i0 == 0 and i1 == m0) else Y03_full[..., i0:i1, :]
+                        chunk_vals.append(xp.sum(u_l * Y03, axis=(-2, -1)))
+                stacked = xp.stack(chunk_vals, axis=-1)
+                accs = stacked if accs is None else (accs + stacked)
+            k4_parts.append(accs)
+
+        k4_feat = k4_parts[0] if len(k4_parts) == 1 else xp.concatenate(k4_parts, axis=-1)
+        feat = k4_feat if feat is None else xp.concatenate([feat, k4_feat], axis=-1)
+        if track_bounds:
+            k4_abs = np.abs(k4_feat)
+            bounds = k4_abs if bounds is None else np.concatenate([bounds, k4_abs], axis=-1)
 
     if track_bounds:
         return feat, bounds
@@ -1597,6 +1753,7 @@ def compile_star_chord_irred(
     np.cumsum(irr_orb_lens, out=offsets[1:])
 
     classic_cands: Dict[int, tuple] = {}
+    k4_cands: Dict[int, tuple] = {}
     ext_cands: Dict[int, tuple] = {}
     compiler = _SymbolicOrbitCompiler()
 
@@ -1607,19 +1764,23 @@ def compile_star_chord_irred(
         if spec is not None:
             classic_cands[slot] = spec
             continue
+        k4_spec = _classify_k4_clique(e0, olen, iu, ju, block_of, block_sizes)
+        if k4_spec is not None:
+            k4_cands[slot] = k4_spec
+            continue
         ext = _classify_extended_orbit(
             e0, olen, iu, ju, block_of, block_sizes, compiler
         )
         if ext is not None:
             ext_cands[slot] = ext
 
-    if not classic_cands and not ext_cands:
+    if not classic_cands and not k4_cands and not ext_cands:
         return None
 
     # Precompute exact FP64 references on two independent random points ONCE.
     rng = np.random.default_rng(0x57A2C40D)
     tests = [rng.uniform(0.25, 0.95, size=int(irr_exps_u8.shape[1])) for _ in range(2)]
-    all_init_slots = sorted(set(classic_cands) | set(ext_cands))
+    all_init_slots = sorted(set(classic_cands) | set(k4_cands) | set(ext_cands))
     refs: List[Dict[int, float]] = [{}, {}]
     for ti, y in enumerate(tests):
         logy = np.log(y)
@@ -1632,7 +1793,8 @@ def compile_star_chord_irred(
 
     max_err = 0.0
     while True:
-        candidate_saved = int(sum(irr_orb_lens[s] for s in set(classic_cands) | set(ext_cands)))
+        cand_slots = set(classic_cands) | set(k4_cands) | set(ext_cands)
+        candidate_saved = int(sum(irr_orb_lens[s] for s in cand_slots))
         consts = _build_consts(
             classic_cands,
             ext_cands,
@@ -1641,10 +1803,11 @@ def compile_star_chord_irred(
             pair_idx,
             saved_monos=candidate_saved,
             max_irr_deg=max_irr_deg,
+            k4_cands=k4_cands,
         )
         if consts is None:
             return None
-        slots = sorted(set(classic_cands) | set(ext_cands))
+        slots = sorted(cand_slots)
         bad = []
         iter_max_err = 0.0
         w_abs = None if consts.w_sparse is not None else np.abs(consts.w)
@@ -1662,7 +1825,7 @@ def compile_star_chord_irred(
                 ref = refs[ti][slot]
                 err = abs(float(got[col]) - ref) / max(1.0, abs(ref))
                 cond = float(abs_got[col]) / max(1e-30, abs(ref))
-                cond_ok = (slot in classic_cands) or (cond <= max_cond_limit)
+                cond_ok = (slot in classic_cands) or (slot in k4_cands) or (cond <= max_cond_limit)
                 if not (err <= VERIFY_RTOL and cond_ok):
                     bad.append(slot)
                 else:
@@ -1672,11 +1835,14 @@ def compile_star_chord_irred(
             break
         for slot in sorted(set(bad)):
             classic_cands.pop(slot, None)
+            k4_cands.pop(slot, None)
             ext_cands.pop(slot, None)
-        if not classic_cands and not ext_cands:
+        if not classic_cands and not k4_cands and not ext_cands:
             return None
 
-    sc_slots = np.asarray(sorted(set(classic_cands) | set(ext_cands)), dtype=np.int32)
+    sc_slots = np.asarray(
+        sorted(set(classic_cands) | set(k4_cands) | set(ext_cands)), dtype=np.int32
+    )
     rem_slots = np.setdiff1d(np.arange(n_irr, dtype=np.int32), sc_slots)
     rem_rows = (
         np.concatenate([np.arange(offsets[s], offsets[s + 1]) for s in rem_slots.tolist()]).astype(
@@ -1691,7 +1857,12 @@ def compile_star_chord_irred(
 
     family_counts: Dict[str, int] = {}
     for slot in sc_slots.tolist():
-        name = classic_cands[slot][0] if slot in classic_cands else ext_cands[slot][0]
+        if slot in classic_cands:
+            name = classic_cands[slot][0]
+        elif slot in k4_cands:
+            name = k4_cands[slot][0]
+        else:
+            name = ext_cands[slot][0]
         family_counts[name] = family_counts.get(name, 0) + 1
 
     max_abs_w = float(np.max(np.abs(consts.w))) if consts.w.size else 0.0
@@ -2003,6 +2174,7 @@ def compile_star_chord_from_reps(
 
     max_irr_deg = 1
     classic_cands: Dict[int, tuple] = {}
+    k4_cands: Dict[int, tuple] = {}
     ext_cands: Dict[int, tuple] = {}
     compiler = _SymbolicOrbitCompiler()
 
@@ -2031,13 +2203,17 @@ def compile_star_chord_from_reps(
         if spec is not None:
             classic_cands[slot] = spec
             continue
+        k4_spec = _classify_k4_clique(e0_buf, olen, iu, ju, block_of, block_sizes)
+        if k4_spec is not None:
+            k4_cands[slot] = k4_spec
+            continue
         ext = _classify_extended_orbit(
             e0_buf, olen, iu, ju, block_of, block_sizes, compiler
         )
         if ext is not None:
             ext_cands[slot] = ext
 
-    if not classic_cands and not ext_cands:
+    if not classic_cands and not k4_cands and not ext_cands:
         return None
 
     # ------------------------------------------------------------------
@@ -2072,7 +2248,7 @@ def compile_star_chord_from_reps(
         y_sp[active_edge_mask] = rng.uniform(0.25, 0.95, size=int(active_edge_mask.sum()))
         tests.append(y_sp)
 
-    all_init_slots = sorted(set(classic_cands) | set(ext_cands))
+    all_init_slots = sorted(set(classic_cands) | set(k4_cands) | set(ext_cands))
     refs: List[Dict[int, float]] = [{}, {}, {}]
     for slot in all_init_slots:
         a, b = int(rep_offsets[slot]), int(rep_offsets[slot + 1])
@@ -2094,9 +2270,8 @@ def compile_star_chord_from_reps(
 
     max_err = 0.0
     while True:
-        candidate_saved = int(
-            sum(int(orbit_lens[s]) for s in (set(classic_cands) | set(ext_cands)))
-        )
+        cand_slots = set(classic_cands) | set(k4_cands) | set(ext_cands)
+        candidate_saved = int(sum(int(orbit_lens[s]) for s in cand_slots))
         consts = _build_consts(
             classic_cands,
             ext_cands,
@@ -2105,10 +2280,11 @@ def compile_star_chord_from_reps(
             pair_idx,
             saved_monos=(0 if skip_profitability_check else candidate_saved),
             max_irr_deg=max_irr_deg,
+            k4_cands=k4_cands,
         )
         if consts is None:
             return None
-        slots = sorted(set(classic_cands) | set(ext_cands))
+        slots = sorted(cand_slots)
         bad = []
         iter_max_err = 0.0
         w_abs = None if consts.w_sparse is not None else np.abs(consts.w)
@@ -2126,7 +2302,7 @@ def compile_star_chord_from_reps(
                 ref = refs[ti][slot]
                 err = abs(float(got[col]) - ref) / max(1.0, abs(ref))
                 cond = float(abs_got[col]) / max(1e-30, abs(ref))
-                cond_ok = (slot in classic_cands) or (cond <= max_cond_limit)
+                cond_ok = (slot in classic_cands) or (slot in k4_cands) or (cond <= max_cond_limit)
                 if not (err <= VERIFY_RTOL and cond_ok):
                     bad.append(slot)
                 else:
@@ -2136,11 +2312,14 @@ def compile_star_chord_from_reps(
             break
         for slot in sorted(set(bad)):
             classic_cands.pop(slot, None)
+            k4_cands.pop(slot, None)
             ext_cands.pop(slot, None)
-        if not classic_cands and not ext_cands:
+        if not classic_cands and not k4_cands and not ext_cands:
             return None
 
-    sc_slots = np.asarray(sorted(set(classic_cands) | set(ext_cands)), dtype=np.int32)
+    sc_slots = np.asarray(
+        sorted(set(classic_cands) | set(k4_cands) | set(ext_cands)), dtype=np.int32
+    )
     rem_slots = np.setdiff1d(np.arange(n_irr, dtype=np.int32), sc_slots)
     stitch = np.empty(n_irr, dtype=np.int32)
     stitch[sc_slots] = np.arange(sc_slots.size, dtype=np.int32)
@@ -2148,7 +2327,12 @@ def compile_star_chord_from_reps(
 
     family_counts: Dict[str, int] = {}
     for slot in sc_slots.tolist():
-        name = classic_cands[slot][0] if slot in classic_cands else ext_cands[slot][0]
+        if slot in classic_cands:
+            name = classic_cands[slot][0]
+        elif slot in k4_cands:
+            name = k4_cands[slot][0]
+        else:
+            name = ext_cands[slot][0]
         family_counts[name] = family_counts.get(name, 0) + 1
 
     max_abs_w = float(np.max(np.abs(consts.w))) if consts.w.size else 0.0

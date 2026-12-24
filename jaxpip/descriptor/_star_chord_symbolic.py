@@ -22,6 +22,7 @@ VERIFY_RTOL = 1e-13
 _MAX_SAMPLE_ROWS = 1024
 _MAX_EXT_VERTS = 8
 _MAX_RING_COMPS = 4
+_MAX_K4_WORK = 50_000_000
 
 
 
@@ -299,6 +300,91 @@ def _classify_orbit(
             if factors[2] is not None:
                 max_power = max(max_power, factors[2][0])
     return FAMILY_NAMES[key], hub_spec, pair_spec, 1.0 / n_aut, max_power
+
+
+def _classify_k4_clique(
+    e0: np.ndarray,
+    orb_len: int,
+    iu: np.ndarray,
+    ju: np.ndarray,
+    block_of: np.ndarray,
+    block_sizes: np.ndarray,
+    *,
+    max_work: int = _MAX_K4_WORK,
+) -> Optional[Tuple[str, Tuple[int, ...], Tuple[int, int, int], float, int]]:
+    """Classify a complete 6-edge 4-clique ``K_4`` orbit for zero-cancellation contraction.
+
+    Because all six edge exponents are strictly positive and ``Y_uu = 0``, any
+    vertex coincidence vanishes identically: the unrestricted sum over
+    ``B_{b0} x B_{b1} x B_{b2} x B_{b3}`` equals ``|Aut(K_4)|`` times the exact
+    distinct-vertex orbit sum with zero inclusion-exclusion subtraction (condition
+    number identically ``1.0``).
+
+    Returns ``("k4_e6", (b0, b1, b2, b3, s2, c12, c23), (s1, s3, c31), 1 / |Aut|, max_power)``
+    or ``None`` if ``e0`` is not a complete ``K_4``, fails the completeness check,
+    or exceeds the ``O(M0 * M1 * M2 * M3)`` work cap.
+    """
+    nz = np.flatnonzero(e0)
+    if nz.size != 6:
+        return None
+    i_nz = iu[nz]
+    j_nz = ju[nz]
+    verts = sorted(set(i_nz.tolist()) | set(j_nz.tolist()))
+    if len(verts) != 4:
+        return None
+    pos = {v: i for i, v in enumerate(verts)}
+    a_mat = [[0] * 4 for _ in range(4)]
+    for t, i, j in zip(nz.tolist(), i_nz.tolist(), j_nz.tolist()):
+        a_mat[pos[i]][pos[j]] = a_mat[pos[j]][pos[i]] = int(e0[t])
+    blocks = [int(block_of[v]) for v in verts]
+
+    n_aut = 0
+    for perm in itertools.permutations(range(4)):
+        if all(blocks[perm[i]] == blocks[i] for i in range(4)) and all(
+            a_mat[perm[i]][perm[j]] == a_mat[i][j] for i in range(4) for j in range(4)
+        ):
+            n_aut += 1
+
+    n_tuples = 1
+    for c in sorted(set(blocks)):
+        m_c = blocks.count(c)
+        n_tuples *= int(np.prod(np.arange(block_sizes[c] - m_c + 1, block_sizes[c] + 1)))
+    if orb_len * n_aut != n_tuples:
+        return None
+
+    m_work = 1
+    for c in blocks:
+        m_work *= int(block_sizes[c])
+    if max_work > 0 and m_work > max_work:
+        return None
+
+    # Orient (v0, v1, v2, v3) to minimize the outer-loop block size M0 and maximize
+    # core-GEMM sharing on (b0, b1, b2, b3, s2, c12, c23) (preferring exponents == 1).
+    best = None
+    for v0, v1, v2, v3 in itertools.permutations(range(4)):
+        b0, b1, b2, b3 = blocks[v0], blocks[v1], blocks[v2], blocks[v3]
+        s1 = a_mat[v0][v1]
+        s2 = a_mat[v0][v2]
+        s3 = a_mat[v0][v3]
+        c12 = a_mat[v1][v2]
+        c23 = a_mat[v2][v3]
+        c31 = a_mat[v3][v1]
+        core = (b0, b1, b2, b3, s2, c12, c23)
+        outer = (s1, s3, c31)
+        rank = (
+            int(block_sizes[b0]),
+            max(s2, c12, c23),
+            s2 + c12 + c23,
+            int(block_sizes[b2]),
+            core,
+            outer,
+        )
+        if best is None or rank < best[0]:
+            best = (rank, core, outer)
+
+    _, core_key, outer_key = best
+    max_power = max(core_key[4], core_key[5], core_key[6], outer_key[0], outer_key[1], outer_key[2])
+    return "k4_e6", core_key, outer_key, 1.0 / n_aut, max_power
 
 
 def _aut_count(adj: List[Dict[int, int]], blocks: Tuple[int, ...]) -> int:

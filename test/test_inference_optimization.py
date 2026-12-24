@@ -856,16 +856,18 @@ def test_star_chord_all_six_families_and_exactness(kernel, monkeypatch):
     np.testing.assert_allclose(np.asarray(got_f32), ref_1.astype(np.float32), rtol=1e-5, atol=1e-5)
 
 
-def test_star_chord_hybrid_k4_fallback(monkeypatch):
-    """Uncompiled K4 / 5-body orbits route to star_chord+<fallback> with exact E/F/H parity."""
+def test_star_chord_hybrid_k5_fallback(monkeypatch):
+    """Uncompiled 5-body K5 orbits route to star_chord+<fallback> with exact E/F/H parity."""
+    import itertools
+
     from jaxpip.descriptor._plan import CompiledBasisPlan
 
     monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
     seeds = _s5_s3_all_six_families_seeds() + [
-        # K4 tetrahedron on AAAA (4 vertices, 6 edges, degrees (3,3,3,3))
-        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
-        # Mixed-block K4 tetrahedron on AAAB (also treewidth 3, uncompiled)
-        {(0, 1): 1, (0, 2): 1, (0, 5): 1, (1, 2): 1, (1, 5): 1, (2, 5): 1},
+        # K5 complete 5-clique on AAAAA (5 vertices, 10 edges -> uncompiled remainder)
+        {(u, v): 1 for u in range(5) for v in range(u + 1, 5)},
+        # Mixed-block K5 on AAAAB (5 vertices, 10 edges -> uncompiled remainder)
+        {(u, v): 1 for u, v in itertools.combinations((0, 1, 2, 3, 5), 2)},
     ]
     B, s = _block_group_flat((5, 3), seeds)
     desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)
@@ -915,6 +917,61 @@ def test_star_chord_hybrid_k4_fallback(monkeypatch):
     np.testing.assert_allclose(np.asarray(e_nn), np.asarray(e_nn_ref), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(np.asarray(f_nn), np.asarray(-g_nn_ref), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(np.asarray(h_nn), np.asarray(h_nn_ref), rtol=1e-12, atol=1e-12)
+
+
+def test_star_chord_k4_clique_exact_parity_fp64_fp32_hessian(monkeypatch):
+    """Native 6-edge K4 contraction compiles with n_rem==0, cond==1, exact FP64/FP32/E/F/H."""
+    from jaxpip.descriptor._plan import CompiledBasisPlan
+
+    monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
+    seeds = _s5_s3_all_six_families_seeds() + [
+        # All-A K4 (d=6)
+        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
+        # Mixed AAAB K4 (d=6)
+        {(0, 1): 1, (0, 2): 1, (0, 5): 1, (1, 2): 1, (1, 5): 1, (2, 5): 1},
+        # Mixed AABB K4 with higher powers (d=8)
+        {(0, 1): 2, (0, 5): 1, (0, 6): 1, (1, 5): 1, (1, 6): 1, (5, 6): 2},
+        # All-A K4 (d=7)
+        {(0, 1): 2, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
+    ]
+    B, s = _block_group_flat((5, 3), seeds)
+    desc = PolynomialDescriptor.from_flat(B, s, alpha=1.3, dtype=jnp.float64)
+    plan = desc._plan
+    assert plan.chosen_irred_backend == "star_chord"
+    assert plan.star_chord_plan is not None
+    assert plan.star_chord_plan.n_rem == 0
+    assert plan.star_chord_plan.family_counts.get("k4_e6", 0) == 4
+
+    rng = np.random.default_rng(406)
+    xyz = jnp.asarray(rng.uniform(0.9, 2.5, size=(8, 3)), dtype=jnp.float64)
+    xyz_b = jnp.asarray(rng.uniform(0.9, 2.5, size=(3, 8, 3)), dtype=jnp.float64)
+    ref = _flat_eval_np(B, s, np.asarray(xyz), alpha=1.3)
+    np.testing.assert_allclose(np.asarray(desc(xyz)), ref, rtol=1e-12, atol=1e-12)
+
+    # FP32 parity (zero subtraction -> condition number 1.0)
+    desc_f32 = PolynomialDescriptor.from_flat(B, s, alpha=1.3, dtype=jnp.float32)
+    assert desc_f32._plan.chosen_irred_backend == "star_chord"
+    assert desc_f32._plan.star_chord_plan.n_rem == 0
+    got_f32 = np.asarray(desc_f32(xyz.astype(jnp.float32)))
+    np.testing.assert_allclose(got_f32, ref.astype(np.float32), rtol=1e-5, atol=1e-5)
+
+    # Analytical E, F, H parity
+    nn = PolynomialNeuralNetwork(desc, [12, 8], key=jax.random.PRNGKey(46))
+    nn = nn.update_scaler(
+        jax.vmap(desc)(xyz_b), jnp.linspace(-0.4, 0.4, 3, dtype=jnp.float64)
+    )
+
+    def nn_e_ref(x):
+        feats = _flat_eval_jax(B, s, x, alpha=1.3)
+        return nn.scaler.unscale_V(nn.layers(nn.scaler.rescale_p(feats[1:]))[0])
+
+    e_nn, f_nn = nn.get_energy_and_forces(xyz)
+    h_nn = nn.get_hessian(xyz)
+    e_ref, g_ref = jax.value_and_grad(nn_e_ref)(xyz)
+    h_ref = jax.hessian(nn_e_ref)(xyz).reshape(24, 24)
+    np.testing.assert_allclose(np.asarray(e_nn), np.asarray(e_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(f_nn), np.asarray(-g_ref), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_nn), np.asarray(h_ref), rtol=1e-11, atol=1e-11)
 
 
 def test_star_chord_partial_group_and_corrupted_orbit_rejection(monkeypatch):
@@ -1351,8 +1408,8 @@ def test_eval_irred_pure_fn_eager_hybrid_branch(monkeypatch):
 
     monkeypatch.setattr(CompiledBasisPlan, "_STAR_CHORD_MIN_MONOS", 512)
     seeds = _s5_s3_all_six_families_seeds() + [
-        # K4 tetrahedron: rejected by the Star-Chord compiler, so it lands in the remainder.
-        {(0, 1): 1, (0, 2): 1, (0, 3): 1, (1, 2): 1, (1, 3): 1, (2, 3): 1},
+        # K5 5-clique: not compiled by Star-Chord, so it lands in the remainder.
+        {(u, v): 1 for u in range(5) for v in range(u + 1, 5)},
     ]
     B, s = _block_group_flat((5, 3), seeds)
     desc = PolynomialDescriptor.from_flat(B, s, alpha=1.2, dtype=jnp.float64)

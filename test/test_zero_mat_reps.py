@@ -1,4 +1,4 @@
-"""Tests for zero-materialization representative compilation (v3) & FI compression."""
+"""Tests for JaxPIP v2 zero-materialization representative compilation, native K4, & FI compression."""
 
 from __future__ import annotations
 
@@ -188,7 +188,8 @@ def test_scpip_ethanol_exact_parity_and_checkpoints(tmp_path, decay_kernel):
 
 
 @pytest.mark.skipif(not _HAS_SCPIP, reason="scpip_gen not available")
-def test_lazy_remainder_and_policies_on_benzene_d6(tmp_path):
+def test_benzene_d6_k4_cliques_compile_losslessly(tmp_path):
+    """Native 6-edge K4 contraction closes benzene d=6 completely (n_rem==0, k4_e6==5)."""
     from scpip_gen import build_global_sc_pip, build_orbit_reps, save_reps_npz
 
     counts = (6, 6)
@@ -197,32 +198,96 @@ def test_lazy_remainder_and_policies_on_benzene_d6(tmp_path):
     reps_path = save_reps_npz(str(tmp_path / "benzene_d6_reps.npz"), reps)
 
     desc_flat = PolynomialDescriptor.from_flat(flat.B, flat.s, alpha=2.5, dtype=jnp.float64)
-    desc_lazy = PolynomialDescriptor.from_reps(
-        reps, alpha=2.5, dtype=jnp.float64, remainder_policy="lazy"
+    desc_reps = PolynomialDescriptor.from_file(
+        reps_path, alpha=2.5, dtype=jnp.float64, remainder_policy="error"
     )
-    assert desc_lazy._plan.raw_flat_u8 is None
-    assert desc_lazy._plan.star_chord_plan is not None
-    assert desc_lazy._plan.star_chord_plan.n_rem == 5  # 5 K4 4-cliques at d=6
-    assert desc_lazy._plan.chosen_irred_backend.startswith("star_chord+")
+    assert desc_flat._plan.star_chord_plan.n_rem == 0
+    assert desc_reps._plan.raw_flat_u8 is None
+    assert desc_reps._plan.star_chord_plan is not None
+    assert desc_reps._plan.star_chord_plan.n_rem == 0
+    assert desc_reps._plan.star_chord_plan.family_counts["k4_e6"] == 5
+    assert desc_reps._plan.chosen_irred_backend == "star_chord"
 
     xyz1 = _random_coords(303, 12)
     xyz_b = _random_coords(404, 12, batch=3)
+    _assert_models_parity(desc_flat, desc_reps, xyz1, xyz_b, check_hessian=True)
+
+
+def test_lazy_remainder_policies_and_checkpoint_roundtrip(tmp_path):
+    """Uncovered 5-body K5 orbits exercise lazy / drop_unsupported / error / max_rem_rows and .eqx reload."""
+    import itertools
+
+    counts = (5, 2)
+    n_atoms = sum(counts)
+    iu, ju = np.triu_indices(n_atoms, k=1)
+    tri = np.full((n_atoms, n_atoms), -1, dtype=np.int32)
+    tri[iu, ju] = np.arange(iu.size, dtype=np.int32)
+    tri[ju, iu] = tri[iu, ju]
+
+    # Build a small basis containing MSA d=3 (all Star-Chord) + 2 uncovered K5 5-cliques
+    msa_basis = msa_generate(list(counts), 3)
+    desc_msa = PolynomialDescriptor(msa_basis, alpha=2.5, dtype=jnp.float64)
+    B_msa = np.asarray(desc_msa.basis_matrix, dtype=np.uint8)
+    s_msa = np.asarray(desc_msa.poly_seg_ids, dtype=np.int32)
+
+    from jaxpip.descriptor._star_chord import expand_orbit_from_rep
+
+    k5_reps = [
+        # AAAAA K5 (1 row)
+        sorted(int(tri[u, v]) for u, v in itertools.combinations((0, 1, 2, 3, 4), 2)),
+        # AAAAB K5 (C(5,4)*C(2,1) = 10 rows)
+        sorted(int(tri[u, v]) for u, v in itertools.combinations((0, 1, 2, 3, 5), 2)),
+    ]
+    extra_rows = []
+    extra_segs = []
+    next_seg = int(s_msa.max()) + 1
+    for edges in k5_reps:
+        orb = expand_orbit_from_rep(
+            np.asarray(edges, dtype=np.int32),
+            np.ones(len(edges), dtype=np.uint8),
+            counts,
+            iu,
+            ju,
+            tri,
+        )
+        extra_rows.append(orb)
+        extra_segs.append(np.full(orb.shape[0], next_seg, dtype=np.int32))
+        next_seg += 1
+
+    B_all = np.vstack([B_msa] + extra_rows)
+    s_all = np.concatenate([s_msa] + extra_segs)
+    flat_path = str(tmp_path / "a5b2_k5_flat.npz")
+    reps_path = str(tmp_path / "a5b2_k5_reps.npz")
+    np.savez_compressed(flat_path, B=B_all, s=s_all)
+    compress_basis_to_reps(flat_path, reps_path, counts=counts)
+
+    desc_flat = PolynomialDescriptor.from_flat(B_all, s_all, alpha=2.5, dtype=jnp.float64)
+    desc_lazy = PolynomialDescriptor.from_file(
+        reps_path, alpha=2.5, dtype=jnp.float64, remainder_policy="lazy"
+    )
+    assert desc_lazy._plan.raw_flat_u8 is None
+    assert desc_lazy._plan.star_chord_plan is not None
+    assert desc_lazy._plan.star_chord_plan.n_rem == 2
+    assert desc_lazy._plan.chosen_irred_backend.startswith("star_chord+")
+
+    xyz1 = _random_coords(303, n_atoms)
+    xyz_b = _random_coords(404, n_atoms, batch=3)
     _assert_models_parity(desc_flat, desc_lazy, xyz1, xyz_b, check_hessian=True)
 
-    # remainder_policy="drop_unsupported": drops the 5 K4 cliques cleanly
-    desc_drop = PolynomialDescriptor.from_reps(
-        reps, alpha=2.5, dtype=jnp.float64, remainder_policy="drop_unsupported"
+    # remainder_policy="drop_unsupported": drops the 2 K5 cliques cleanly
+    desc_drop = PolynomialDescriptor.from_file(
+        reps_path, alpha=2.5, dtype=jnp.float64, remainder_policy="drop_unsupported"
     )
     assert desc_drop._plan.chosen_irred_backend == "star_chord"
-    assert desc_drop.dropped_orbit_indices.size == 5
-    assert desc_drop.feature_dim == desc_flat.feature_dim - 5
+    assert desc_drop.dropped_orbit_indices.size == 2
+    assert desc_drop.feature_dim == desc_flat.feature_dim - 2
     p_flat = np.asarray(desc_flat(xyz1))
     p_drop = np.asarray(desc_drop(xyz1))
     np.testing.assert_allclose(p_drop, p_flat[desc_drop.kept_poly_indices], rtol=1e-12, atol=1e-12)
 
     # Checkpoint save + reload preserves remainder_policy="drop_unsupported" automatically
     nn_drop = PolynomialNeuralNetwork(desc_drop, hidden_layers=[12, 12], key=jax.random.PRNGKey(13))
-    nn_path = nn_drop.save(str(tmp_path / "benz_drop_nn.eqx"))
+    nn_path = nn_drop.save(str(tmp_path / "k5_drop_nn.eqx"))
     nn_reloaded = PolynomialNeuralNetwork.from_file(reps_path, nn_path)
     assert nn_reloaded.descriptor.feature_dim == desc_drop.feature_dim
     assert nn_reloaded.descriptor._plan.remainder_policy == "drop_unsupported"
@@ -238,7 +303,7 @@ def test_lazy_remainder_and_policies_on_benzene_d6(tmp_path):
     lin_drop = PolynomialLinearModel(
         desc_drop, coeffs=jnp.linspace(-0.02, 0.02, desc_drop.feature_dim, dtype=jnp.float64)
     )
-    lin_path = lin_drop.save(str(tmp_path / "benz_drop_lin.eqx"))
+    lin_path = lin_drop.save(str(tmp_path / "k5_drop_lin.eqx"))
     lin_reloaded = PolynomialLinearModel.from_file(reps_path, lin_path)
     assert lin_reloaded.descriptor.feature_dim == desc_drop.feature_dim
     np.testing.assert_allclose(
@@ -250,12 +315,12 @@ def test_lazy_remainder_and_policies_on_benzene_d6(tmp_path):
 
     # remainder_policy="error" raises ValueError
     with pytest.raises(ValueError, match="not covered by Star-Chord"):
-        PolynomialDescriptor.from_reps(reps, alpha=2.5, remainder_policy="error")
+        PolynomialDescriptor.from_file(reps_path, alpha=2.5, remainder_policy="error")
 
-    # max_rem_rows guard raises before allocating remainder
+    # max_rem_rows guard raises before allocating remainder (11 total remainder rows > 5)
     with pytest.raises(ValueError, match="max_rem_rows"):
-        PolynomialDescriptor.from_reps(
-            reps, alpha=2.5, remainder_policy="lazy", max_rem_rows=10
+        PolynomialDescriptor.from_file(
+            reps_path, alpha=2.5, remainder_policy="lazy", max_rem_rows=5
         )
 
 
@@ -379,7 +444,7 @@ def test_c14h30_44atom_zero_materialization_d5_and_d8():
     nn5 = PolynomialNeuralNetwork(desc5, hidden_layers=[16, 16], key=jax.random.PRNGKey(44))
     _check_fd_forces(nn5, xyz, sample_atoms=[0, 7, 14, 43])
 
-    # 2. d=8 connected: 2,048 -> 2,007 surviving polys (drops 41 K4 cliques), zero flat B
+    # 2. d=8 connected: ALL 2,048 orbits (incl. 41 K4 cliques) compile losslessly with n_rem == 0!
     desc8 = PolynomialDescriptor.from_scpip(
         counts,
         d_max=8,
@@ -387,10 +452,12 @@ def test_c14h30_44atom_zero_materialization_d5_and_d8():
         rule="connected",
         alpha=2.5,
         dtype=jnp.float64,
-        remainder_policy="drop_unsupported",
+        remainder_policy="error",
     )
-    assert desc8.feature_dim == 2007
-    assert desc8.dropped_orbit_indices.size == 41
+    assert desc8.feature_dim == 2048
+    assert desc8.dropped_orbit_indices.size == 0
+    assert desc8._plan.star_chord_plan.n_rem == 0
+    assert desc8._plan.star_chord_plan.family_counts["k4_e6"] == 41
     assert desc8._plan.chosen_irred_backend == "star_chord"
     p8_0 = np.asarray(desc8(xyz))
     perm = _random_block_perm(rng, counts)

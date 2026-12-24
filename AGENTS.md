@@ -64,8 +64,8 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 │   │   ├── _backends.py              # Tracing, HIGHEST matmul, XLA/scan evaluators
 │   │   ├── _ring.py                  # Exact sparse invariant-ring reduction
 │   │   ├── _pallas.py                # Pallas-Triton and adaptive GPU routing
-│   │   ├── _star_chord_symbolic.py   # Atom blocks and symbolic orbit compiler
-│   │   ├── _star_chord.py            # Contraction constants, sparse readout, flat & from_reps compilers
+│   │   ├── _star_chord_symbolic.py   # Atom blocks, symbolic orbit & K4 clique (k4_e6) classifiers
+│   │   ├── _star_chord.py            # Contraction constants, sparse readout, K4 trace, flat & from_reps compilers
 │   │   ├── _plan.py                  # CompiledBasisPlan orchestration, tiling, sparse N>64 forces & AD
 │   │   └── kernel.py                 # Reference Morse / reciprocal kernels (HIGHEST precision)
 │   ├── model/

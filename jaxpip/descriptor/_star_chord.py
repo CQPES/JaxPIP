@@ -1,8 +1,8 @@
-"""Hub-Spoke-Chord O(N^3) algebraic contraction compiler for irreducible orbits.
+"""Hub-Spoke-Chord O(N^3) + native K_4 algebraic contraction compiler for irreducible orbits.
 
-Irreducible orbits are rewritten from generic ``(B, s)`` into exact closed-form
-batched tensor contractions over atom equivalence blocks using three composable
-mechanisms:
+Irreducible orbits are rewritten from generic ``(B, s)`` or compact CSR orbit
+representatives (``scpip_reps_v1``) into exact closed-form batched tensor
+contractions over atom equivalence blocks using four composable mechanisms:
 
 1. **Hub-Spoke Stars**: arbitrary-arity 1-hub stars over spoke power sums
    ``S[p, c, h] = sum_{u in B_c} Yp[h, u]`` via exact same-block leaf
@@ -15,11 +15,18 @@ mechanisms:
 3. **Incremental Ring-Product Closure**: multi-component orbits are expressed
    through sequential exact injective ring products ``p_A * p_B - overlaps``
    anchored on the connected contractions above.
+4. **Zero-Cancellation 6-Edge K_4 Clique Contraction (``k4_e6``)**: complete
+   4-cliques vanish identically on any vertex coincidence (``Y_uu = 0``), so
+   an ``O(N^2)``-memory chunked outer-vertex trace contraction closes all
+   ``k_max = 4`` orbits losslessly across arbitrary degree with condition
+   number identically ``1.0`` (and a slice-free constant-projection export path
+   for dynamic-batch FP64 ONNX).
 
-Every candidate orbit is verified against its exact flat monomial sum on two
-independent FP64 points (``rtol <= 1e-13``) plus a dtype-aware cancellation
-guard before acceptance; anything unsupported or rejected falls back seamlessly
-via ``rem_slots`` and ``stitch_perm``.
+Every candidate orbit is verified against its exact sum in FP64 (2-point flat
+check in :func:`compile_star_chord_irred`; zero-memory 3-point check in
+:func:`compile_star_chord_from_reps`) plus a dtype-aware cancellation guard
+before acceptance; anything unsupported or rejected falls back seamlessly via
+``rem_slots`` and ``stitch_perm`` (or ``remainder_policy``).
 """
 
 

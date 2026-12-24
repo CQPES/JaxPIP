@@ -97,7 +97,7 @@ desc = PolynomialDescriptor(basis, alpha=1.0, decay_kernel="morse", dtype=jnp.fl
 
 Format guidance:
 - Use flat `.npz` (or `from_flat`) for medium/large flat bases (> 50,000 monomials): initialization is up to 30x–50x faster than parsing nested JSON.
-- Use `scpip_reps_v1` `.npz` (`from_reps`, `from_scpip`, or `jaxpip compress` / `jaxpip.basis.compress_basis_to_reps`) for huge molecules (tens to hundreds of atoms, billions–trillions of monomials) or ultra-compact FI/SC-PIP storage: Star-Chord compiles directly from orbit representatives without allocating `(M, D)`. For $N > 64$, analytical forces also skip the dense `(N, D)` incidence matrix via sparse index accumulation.
+- Use `scpip_reps_v1` `.npz` (`from_reps`, `from_scpip`, or `jaxpip compress` / `jaxpip.basis.compress_basis_to_reps`) for huge molecules (tens to hundreds of atoms, billions–trillions of monomials) or ultra-compact FI/SC-PIP storage: Star-Chord (including native zero-cancellation 6-edge $K_4$ contraction `k4_e6`, closing all $k_{\max} = 4$ bases losslessly across arbitrary degree within the work cap) compiles directly from orbit representatives without allocating `(M, D)`. For $N > 64$, analytical forces also skip the dense `(N, D)` incidence matrix via sparse index accumulation.
 - `.json` / `.json.gz` and flat `.npz` representing the same basis produce identical descriptors, predictions, and `basis_sha256` fingerprints. `scpip_reps_v1` `.npz` yields identical descriptors and predictions, while using a compact `reps_v1:` fingerprint (reload a `reps_v1` checkpoint with the same `*_reps.npz`).
 
 ---

@@ -108,7 +108,11 @@ descriptor = PolynomialDescriptor.from_flat(B, s, alpha=1.0, dtype=jnp.float64)
 
 For large molecules (tens to hundreds of atoms, where a flat `(B, s)` matrix
 would exceed RAM/disk), JaxPIP also supports zero-materialization CSR orbit
-representatives (`scpip_reps_v1` `.npz`):
+representatives (`scpip_reps_v1` `.npz`). Native zero-cancellation 6-edge
+$K_4$ clique contraction (`k4_e6`) closes all `k_max = 4` SC-PIP bases
+losslessly (`n_rem = 0`) across arbitrary degree (within the $K_4$ work cap);
+`remainder_policy` governs any remaining uncovered orbits (e.g., $k \ge 5$
+cliques):
 
 ```python
 from jaxpip.basis import compress_basis_to_reps

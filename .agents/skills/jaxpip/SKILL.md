@@ -113,6 +113,8 @@ Format guidance:
 
 ### 3.1 Linear PIP Model (`PolynomialLinearModel`)
 
+For degree $d \le 4$ flat linear PIPs (including large Fragment / Subgroup linear PIPs such as Ethanol, NMA, Glycine, and Aspirin), `PolynomialLinearModel` automatically compiles and caches an exact pure-JAX Schur-block bilinear contraction (`_schur_linear.py`) on concrete coefficients — zero refit, zero API change, `Precision.HIGHEST` everywhere, with transparent fallback during coefficient differentiation (`eqx.filter_value_and_grad`) and ONNX export.
+
 ```python
 import jax
 import jax.numpy as jnp

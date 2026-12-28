@@ -44,6 +44,10 @@ from jaxpip.descriptor._ring import (
     _select_pivots_sparse,
     compile_invariant_ring,
 )
+from jaxpip.descriptor._schur_linear import (
+    SchurLinearPlan,
+    compile_schur_linear_plan,
+)
 from jaxpip.descriptor._star_chord import (
     StarChordPlan,
     _pair_layout,
@@ -207,6 +211,10 @@ class CompiledBasisPlan:
     _PURE_LAX_STAR_CHORD_MIN_MONOS: int = 1_024
     _GPU_STAR_CHORD_MIN_BATCH: int = 8
     _CPU_CACHE_BUDGET_BYTES: int = 20 * 1024 * 1024
+    _SCHUR_LINEAR_MIN_MONOS: int = 2_000
+    _SCHUR_LINEAR_MAX_DIST_D3: int = 300
+    _SCHUR_LINEAR_MAX_DIST_D4: int = 91
+    _SCHUR_LINEAR_CACHE_MAX: int = 4
 
     def __init__(
         self,
@@ -677,6 +685,9 @@ class CompiledBasisPlan:
         self._cpu_1wave_E_u8: Optional[jax.Array] = None
         self._cpu_1wave_seg: Optional[jax.Array] = None
         self._cpu_1wave_E_dtype: Optional[jax.Array] = None
+        self._schur_cache: collections.OrderedDict[
+            bytes, Optional[SchurLinearPlan]
+        ] = collections.OrderedDict()
 
         self._init_gpu_1wave_buffers()
 
@@ -930,6 +941,7 @@ class CompiledBasisPlan:
         self._cpu_1wave_E_u8 = None
         self._cpu_1wave_seg = None
         self._cpu_1wave_E_dtype = None
+        self._schur_cache = collections.OrderedDict()
         self.has_dup_orbits = False
         self.raw_to_uniq_j = None
         self.compiled_steps = []
@@ -2017,7 +2029,133 @@ class CompiledBasisPlan:
             indices_are_sorted=True,
         ).T
 
+    def _is_schur_linear_eligible(self, *, force: bool = False) -> bool:
+        """Check whether this basis qualifies for Schur-block bilinear linear contraction."""
+        if self.raw_flat_u8 is None or self.raw_orbit_len is None:
+            return False
+        max_deg = self.basis_info.max_degree
+        if not (1 <= max_deg <= 4) or self.num_dist <= 0:
+            return False
+        max_d = (
+            self._SCHUR_LINEAR_MAX_DIST_D3
+            if max_deg <= 3
+            else self._SCHUR_LINEAR_MAX_DIST_D4
+        )
+        if self.num_dist > max_d:
+            return False
+        if not force:
+            if self.basis_info.num_flat_mono < int(self._SCHUR_LINEAR_MIN_MONOS):
+                return False
+            if (
+                self.chosen_irred_backend == "star_chord"
+                and self._sc_rem_fn is None
+                and self.basis_info.num_poly < 2_000
+            ):
+                return False
+        return True
+
+    def _get_schur_linear_plan(
+        self, coeffs: jax.Array, *, force: bool = False
+    ) -> Optional[SchurLinearPlan]:
+        """Lazily compile and LRU-cache a verified SchurLinearPlan for concrete ``coeffs``."""
+        if not self._is_schur_linear_eligible(force=force):
+            return None
+        if isinstance(coeffs, jax.core.Tracer) or has_ad_tracer(coeffs):
+            return None
+        with jax.ensure_compile_time_eval():
+            coeffs_np = np.ascontiguousarray(
+                np.asarray(coeffs, dtype=np.float64)
+            ).reshape(-1)
+            if coeffs_np.size != self.raw_num_poly:
+                return None
+            key = hashlib.blake2b(
+                coeffs_np.tobytes() + (b"\x01" if force else b"\x00"),
+                digest_size=16,
+            ).digest()
+            if key in self._schur_cache:
+                self._schur_cache.move_to_end(key)
+                return self._schur_cache[key]
+            schur = compile_schur_linear_plan(
+                self.raw_flat_u8,
+                self.raw_orbit_len,
+                coeffs_np,
+                alpha=self.alpha,
+                decay_kernel=self.decay_kernel,
+                verify=True,
+            )
+            if schur is not None and not force:
+                mono_work = max(
+                    50_000,
+                    self.basis_info.num_flat_mono * max(1, self.basis_info.max_degree),
+                )
+                if schur.est_fmas_ef > mono_work:
+                    schur = None
+            self._schur_cache[key] = schur
+            while len(self._schur_cache) > int(self._SCHUR_LINEAR_CACHE_MAX):
+                self._schur_cache.popitem(last=False)
+            return schur
+
+    def _choose_schur_batch_tile(
+        self, schur: SchurLinearPlan, batch_size: int, dt: Any
+    ) -> int:
+        """Choose a memory-safe batch tile size for Schur SoA evaluation (0 = no tiling)."""
+        if batch_size <= 64:
+            return 0
+        bpf = schur.batch_peak_bytes_per_frame(dt)
+        if bpf <= 0:
+            return 0
+        if self.platform == "gpu":
+            budget = (
+                min(2_000_000_000, max(256_000_000, self._gpu_vram_bytes // 6))
+                if self._gpu_vram_bytes > 0
+                else 512_000_000
+            )
+        else:
+            budget = 128 * 1024 * 1024
+        if batch_size * bpf <= budget:
+            return 0
+        return max(32, min(4096, budget // bpf))
+
     def linear_energy(self, xyz: jax.Array, coeffs: jax.Array) -> jax.Array:
+        if not is_export_or_symbolic_tracing(xyz):
+            schur = self._get_schur_linear_plan(coeffs)
+            if schur is not None:
+                out_dt = jnp.result_type(xyz.dtype, coeffs.dtype)
+                evs = schur.get_evaluators(out_dt, self.platform)
+                if has_ad_tracer(xyz):
+                    return (
+                        evs["eval_batch_e"](xyz)
+                        if xyz.ndim == 3
+                        else evs["eval_1d_e"](xyz)
+                    )
+                if xyz.ndim == 3 and isinstance(xyz.shape[0], int):
+                    tile = self._choose_schur_batch_tile(
+                        schur, int(xyz.shape[0]), out_dt
+                    )
+                    if tile > 0:
+                        return _tile_batch_scan(evs["eval_batch_e"], xyz, tile)
+                    return evs["eval_batch_e"](xyz)
+
+                @custom_batching.custom_vmap
+                def _schur_e_1d(x1: jax.Array) -> jax.Array:
+                    return evs["eval_1d_e"](x1)
+
+                @_schur_e_1d.def_vmap
+                def _schur_e_vmap(axis_size, in_b, xb):
+                    if not in_b[0]:
+                        return _schur_e_1d(xb), False
+                    if has_ad_tracer(xb):
+                        return jax.vmap(evs["eval_1d_e"])(xb), True
+                    if isinstance(axis_size, int):
+                        if self.platform == "cpu" and axis_size < 4:
+                            return jax.vmap(evs["eval_1d_e"])(xb), True
+                        tile = self._choose_schur_batch_tile(schur, axis_size, out_dt)
+                        if tile > 0:
+                            return _tile_batch_scan(evs["eval_batch_e"], xb, tile), True
+                    return evs["eval_batch_e"](xb), True
+
+                return _schur_e_1d(xyz)
+
         if (
             xyz.ndim <= 3
             and not is_export_or_symbolic_tracing(xyz)
@@ -2083,6 +2221,49 @@ class CompiledBasisPlan:
     def linear_energy_and_forces(
         self, xyz: jax.Array, coeffs: jax.Array
     ) -> Tuple[jax.Array, jax.Array]:
+        if not is_export_or_symbolic_tracing(xyz):
+            schur = self._get_schur_linear_plan(coeffs)
+            if schur is not None:
+                out_dt = jnp.result_type(xyz.dtype, coeffs.dtype)
+                evs = schur.get_evaluators(out_dt, self.platform)
+                if has_ad_tracer(xyz):
+                    return (
+                        evs["eval_batch_ef"](xyz)
+                        if xyz.ndim == 3
+                        else evs["eval_1d_ef"](xyz)
+                    )
+                if xyz.ndim == 3 and isinstance(xyz.shape[0], int):
+                    tile = self._choose_schur_batch_tile(
+                        schur, int(xyz.shape[0]), out_dt
+                    )
+                    if tile > 0:
+                        return _tile_batch_scan(evs["eval_batch_ef"], xyz, tile)
+                    return evs["eval_batch_ef"](xyz)
+
+                @custom_batching.custom_vmap
+                def _schur_ef_1d(x1: jax.Array) -> Tuple[jax.Array, jax.Array]:
+                    return evs["eval_1d_ef"](x1)
+
+                @_schur_ef_1d.def_vmap
+                def _schur_ef_vmap(axis_size, in_b, xb):
+                    if not in_b[0]:
+                        v, f = _schur_ef_1d(xb)
+                        return (v, f), (False, False)
+                    if has_ad_tracer(xb):
+                        return jax.vmap(evs["eval_1d_ef"])(xb), (True, True)
+                    if isinstance(axis_size, int):
+                        if self.platform == "cpu" and axis_size < 4:
+                            return jax.vmap(evs["eval_1d_ef"])(xb), (True, True)
+                        tile = self._choose_schur_batch_tile(schur, axis_size, out_dt)
+                        if tile > 0:
+                            return (
+                                _tile_batch_scan(evs["eval_batch_ef"], xb, tile),
+                                (True, True),
+                            )
+                    return evs["eval_batch_ef"](xb), (True, True)
+
+                return _schur_ef_1d(xyz)
+
         if (
             xyz.ndim <= 3
             and not is_export_or_symbolic_tracing(xyz)

@@ -7,7 +7,7 @@ import jax
 from jax import numpy as jnp
 
 from jaxpip.descriptor import PolynomialDescriptor
-from jaxpip.descriptor._backends import _mm_hi
+from jaxpip.descriptor._backends import _mm_hi, is_export_or_symbolic_tracing
 
 
 class PolynomialLinearModel(eqx.Module):
@@ -138,6 +138,12 @@ class PolynomialLinearModel(eqx.Module):
         xyz: jax.Array,
     ) -> Tuple[jax.Array, jax.Array, jax.Array]:
         plan = self.descriptor._plan
+        if not is_export_or_symbolic_tracing(xyz):
+            schur = plan._get_schur_linear_plan(self.coeffs)
+            if schur is not None:
+                out_dt = jnp.result_type(xyz.dtype, self.coeffs.dtype)
+                evs = schur.get_evaluators(out_dt, plan.platform)
+                return plan.energy_forces_and_hessian_from_y(xyz, evs["eval_y_1d"])
         if plan._should_use_1wave_hessian(xyz.dtype):
             E, seg = plan._get_1wave_E_and_seg(xyz.dtype)
             c_flat = (

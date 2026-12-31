@@ -54,8 +54,9 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 ├── pyproject.toml                    # Package metadata, deps, extras, CLI entry point
 ├── jaxpip/
 │   ├── basis/
-│   │   ├── __init__.py               # load_basis, get_basis_info, flatten_basis, compress_*_to_reps, SC-PIP exports
+│   │   ├── __init__.py               # load_basis, get_basis_info, flatten_basis, compress_*_to_reps, SC-PIP & NR-PIP exports
 │   │   ├── msa.py                    # Pure-Python MSA 2.0.1 basis generator (zero jax import)
+│   │   ├── nrpip.py                  # Pure-Python/NumPy Non-Redundant single-orbit PIP generator & Molien oracle (zero jax import)
 │   │   ├── reps.py                   # Lossless PIP/SC-PIP/FI -> scpip_reps_v1 CSR compressor
 │   │   └── scpip/                    # Built-in pure-Python/NumPy Global & Centered SC-PIP generator (zero jax import)
 │   │       ├── __init__.py           # Public SC-PIP API exports
@@ -64,9 +65,9 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 │   │       ├── builder.py            # Dry-run planner, zero-duplicate scatter, & build_orbit_reps
 │   │       ├── centered.py           # Centered local-cluster engine (expanded & CenteredOrbitRepBasis)
 │   │       └── io.py                 # Atomic flat .npz, scpip_reps_v1, centered_scpip_reps_v1, & JSON I/O
-│   ├── cli/entries.py                # `jaxpip` CLI: gen, scpip, bas2json, convert, compress, show
+│   ├── cli/entries.py                # `jaxpip` CLI: gen, scpip, nrpip, bas2json, convert, compress, show
 │   ├── descriptor/
-│   │   ├── polynomial_descriptor.py  # PolynomialDescriptor (JSON, flat .npz, from_flat, from_reps, from_scpip)
+│   │   ├── polynomial_descriptor.py  # PolynomialDescriptor (JSON, flat .npz, from_flat, from_reps, from_scpip, from_nrpip)
 │   │   ├── _validation.py            # Basis validation and exact orbit hashing
 │   │   ├── _backends.py              # Tracing, HIGHEST matmul, XLA/scan evaluators
 │   │   ├── _ring.py                  # Exact sparse invariant-ring reduction
@@ -93,6 +94,7 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
     ├── conftest.py                   # x64 setup, water oracle fixtures
     ├── test_basis.py                 # Basis I/O and metadata tests
     ├── test_basis_msa.py             # Pure-Python MSA generator oracle tests
+    ├── test_basis_nrpip.py           # Built-in NR-PIP generator, Molien series, ring completeness/minimality, & CLI/AD tests
     ├── test_basis_scpip.py           # Built-in SC-PIP generator oracles, zero-jax import, global & centered reps
     ├── test_cli.py                   # CLI gen/scpip/show/convert/compress roundtrip tests
     ├── test_descriptor.py            # Descriptor invariance, kernels, AD tests

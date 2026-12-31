@@ -263,3 +263,57 @@ def test_scpip_cli_plan_build_reps_and_centered(capsys, tmp_path):
     with pytest.raises(SystemExit) as exc:
         run_cli(capsys, ["scpip", "build", "2 1 1", str(tmp_path / "bad"), "--d-max", "3", "--reps", "--json"])
     assert exc.value.code == 2
+
+
+def test_nrpip_cli_plan_build_reps_and_guards(capsys, tmp_path):
+    """jaxpip nrpip {plan, build} + show + descriptor handoff."""
+    import gzip
+
+    import numpy as np
+
+    from jaxpip.descriptor import PolynomialDescriptor
+
+    # Auto-complete plan on H3S (Lu & Li 2016 PES-III: 1 const + 9 NR-PIPs, N_mu = 27)
+    out_plan = run_cli(capsys, ["nrpip", "plan", "3 1"])
+    assert "N_p=10" in out_plan
+    assert "N_mu=27" in out_plan
+    assert "ring_complete=True" in out_plan
+
+    # Flat .npz + .json.gz export
+    flat_base = str(tmp_path / "h3s_nr")
+    out_build = run_cli(capsys, ["nrpip", "build", "H H H S", flat_base, "--json"])
+    assert "N_p=10" in out_build
+    assert (tmp_path / "h3s_nr.npz").exists()
+    assert (tmp_path / "h3s_nr.json.gz").exists()
+    with gzip.open(tmp_path / "h3s_nr.json.gz", "rt") as fh:
+        inv = json.load(fh)
+    assert len(inv) == 10 and inv[0] == [[0, 0, 0, 0, 0, 0]]
+
+    # Zero-mat --reps build on 194-atom C64H130 d=4 k=4
+    reps_base = str(tmp_path / "c64h130_d4_nr")
+    out_reps = run_cli(
+        capsys,
+        ["nrpip", "build", "64 130", reps_base, "--d-max", "4", "--k-max", "4", "--reps"],
+    )
+    assert "scpip_reps_v1" in out_reps
+    show_reps = run_cli(capsys, ["show", reps_base + ".npz"])
+    assert "num_atoms=194" in show_reps
+
+    # Descriptor parity between flat JSON, flat .npz, and from_nrpip on H3S
+    d_json = PolynomialDescriptor.from_file(flat_base + ".json.gz", alpha=1.0)
+    d_npz = PolynomialDescriptor.from_file(flat_base + ".npz", alpha=1.0)
+    d_mem = PolynomialDescriptor.from_nrpip("3 1", alpha=1.0)
+    xyz = np.array(
+        [[0.0, 0.0, 0.0], [1.1, 0.2, 0.0], [-0.3, 1.2, 0.1], [0.1, -0.2, 1.4]],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(np.asarray(d_json(xyz)), np.asarray(d_npz(xyz)), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(d_json(xyz)), np.asarray(d_mem(xyz)), rtol=1e-13, atol=1e-13)
+
+    # Error guards: missing --d-max on large group, and --reps + --json
+    with pytest.raises(SystemExit) as exc1:
+        run_cli(capsys, ["nrpip", "plan", "10 8"])
+    assert exc1.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        run_cli(capsys, ["nrpip", "build", "3 1", str(tmp_path / "bad_nr"), "--reps", "--json"])
+    assert exc2.value.code == 2

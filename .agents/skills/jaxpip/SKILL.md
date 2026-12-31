@@ -60,6 +60,11 @@ jaxpip scpip plan "10 8" --d-max 5 --rule hub_sc
 jaxpip scpip build "16 34" c16h34_d5_hub_reps.npz --d-max 5 --k-max 4 --rule hub_sc --reps
 jaxpip scpip build-centered "1 30 18 30 27" hmx_d5_centered_reps.npz --d-max 5 --k-max 4
 
+# Generate a Non-Redundant single-orbit PIP (NR-PIP) basis for compact NR-PIP-NN models
+jaxpip nrpip plan "3 1"
+jaxpip nrpip build "3 1" h3s_nr.npz --json
+jaxpip nrpip build "16 34" c16h34_d4_nr_reps.npz --d-max 4 --k-max 4 --reps
+
 # Convert between .BAS, .json, .json.gz, and flat compressed .npz
 jaxpip convert CH4_d5.json.gz CH4_d5.npz
 
@@ -95,6 +100,7 @@ from jaxpip.basis.scpip import build_orbit_reps
 reps = build_orbit_reps((16, 34), d_max=5, k_max=4, rule="hub_sc")
 desc = PolynomialDescriptor.from_reps(reps, alpha=2.0, remainder_policy="lazy")
 desc = PolynomialDescriptor.from_scpip((16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0)
+desc_nr = PolynomialDescriptor.from_nrpip((3, 1), alpha=1.0)
 
 # Or directly from the pure-Python MSA generator (no jax import needed for msa.generate)
 from jaxpip.basis.msa import generate
@@ -289,7 +295,7 @@ onnxsim model_ef_fp64.onnx model_ef_fp64.sim.onnx --enable-onnxruntime-optimizat
 ## 6. Troubleshooting Quick Reference
 
 | Symptom | Cause | Fix |
-| :--- | :--- | :--- |
+| :---: | :---: | :---: |
 | `UserWarning: JAX x64 is not enabled` | `PolynomialDescriptor(..., dtype=jnp.float64)` created before enabling x64 | Put `jax.config.update("jax_enable_x64", True)` at the top of the script. |
 | `TypeError: unhashable type: 'jaxlib...'` on `jax.jit(model.get_energy)` | Bound method captures `model` containing non-hashable JAX arrays on `_plan` | Use `jax.jit(lambda x: model.get_energy(x))` or `@eqx.filter_jit`. |
 | `ValueError: Checkpoint basis mismatch` | Loaded basis file differs in content, orbit order, or `remainder_policy` (or mixes flat vs `scpip_reps_v1`) from the checkpoint's `basis_sha256` | Pass the exact basis file (matching `.json`/`.json.gz`/flat `.npz`, or matching `*_reps.npz`) used to save the model. |

@@ -84,6 +84,36 @@ def _add_scpip_centered_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_nrpip_args(parser: argparse.ArgumentParser) -> None:
+    from jaxpip.basis.nrpip import NRPIP_PREFERENCES
+
+    parser.add_argument(
+        "spec",
+        help=(
+            'Stoichiometry: element counts ("3 1", "3_1") or element '
+            'symbols ("H H H S"); same-element atoms must be contiguous'
+        ),
+    )
+    parser.add_argument(
+        "--d-max",
+        type=int,
+        default=None,
+        help="max total degree (optional for small groups N <= 5, |G| <= 24)",
+    )
+    parser.add_argument(
+        "--k-max",
+        type=int,
+        default=None,
+        help="optional max body order filter on surviving NR-PIP generators",
+    )
+    parser.add_argument(
+        "--prefer",
+        default="elementary",
+        choices=list(NRPIP_PREFERENCES),
+        help="generator selection priority (default: elementary)",
+    )
+
+
 def get_version() -> str:
     try:
         return version("jaxpip")
@@ -279,6 +309,56 @@ def main() -> None:
     )
     _add_scpip_centered_args(scpip_build_c)
     scpip_build_c.add_argument("out", help="output path (.npz appended if missing)")
+
+    nrpip_parser = subparsers.add_parser(
+        "nrpip",
+        help="Non-Redundant single-orbit PIP (NR-PIP) planner & generator",
+    )
+    nrpip_sub = nrpip_parser.add_subparsers(
+        dest="nrpip_command",
+        required=True,
+        help="NR-PIP sub-commands",
+    )
+
+    nrpip_plan = nrpip_sub.add_parser(
+        "plan",
+        help="exact dry-run for an NR-PIP basis (Molien & NR counts, no allocation)",
+    )
+    _add_nrpip_args(nrpip_plan)
+
+    nrpip_build = nrpip_sub.add_parser(
+        "build",
+        help="build an NR-PIP basis and export flat .npz, JSON, or zero-mat --reps .npz",
+    )
+    _add_nrpip_args(nrpip_build)
+    nrpip_build.add_argument("out", help="output path (.npz appended if missing)")
+    nrpip_build.add_argument(
+        "--reps",
+        action="store_true",
+        help=(
+            "export zero-materialization scpip_reps_v1 .npz (CSR orbit "
+            "representatives only, skipping flat (B, s) allocation)"
+        ),
+    )
+    nrpip_build.add_argument(
+        "--json",
+        action="store_true",
+        help="also write JaxPIP InvariantBasis JSON (.json.gz) next to the .npz",
+    )
+    nrpip_build.add_argument(
+        "--max-rows",
+        type=int,
+        default=50_000_000,
+        help="guard threshold on N_mu before flat allocation (default: 50000000)",
+    )
+    nrpip_build.add_argument(
+        "--compresslevel",
+        type=int,
+        default=9,
+        choices=range(10),
+        metavar="{0..9}",
+        help="gzip compression level for --json output (default: 9)",
+    )
 
     args = parser.parse_args()
 
@@ -536,6 +616,72 @@ def main() -> None:
                 else:
                     basis = build_global_sc_pip(
                         args.spec, max_rows=args.max_rows, **kwargs
+                    )
+                    npz_path = save_basis_npz(args.out, basis)
+                    print(
+                        f"saved {npz_path}  (N_p={basis.N_p}, N_mu={basis.N_mu}, "
+                        f"rule={basis.rule})"
+                    )
+                    if args.json:
+                        json_path = re.sub(r"\.npz$", "", npz_path) + ".json.gz"
+                        json_path = save_basis_json(
+                            json_path, basis, gz=True, compresslevel=args.compresslevel
+                        )
+                        print(f"saved {json_path}  (JaxPIP InvariantBasis)")
+        except (ValueError, OverflowError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+    elif args.command == "nrpip":
+        from jaxpip.basis.nrpip import (
+            build_nrpip,
+            build_nrpip_reps,
+            plan_nrpip,
+            save_basis_json,
+            save_basis_npz,
+            save_reps_npz,
+        )
+
+        nr_kwargs = dict(
+            d_max=args.d_max,
+            k_max=args.k_max,
+            prefer=args.prefer,
+        )
+        try:
+            if args.nrpip_command == "plan":
+                plan = plan_nrpip(args.spec, **nr_kwargs)
+                print(
+                    f"NR-PIP plan: prefer={plan.prefer}  spec={args.spec!r}  "
+                    f"N={plan.N}  N_d={plan.N_d}  d_max={plan.d_max}  "
+                    f"eff_d_max={plan.eff_d_max}  k_max={plan.k_max}  "
+                    f"ring_complete={plan.is_ring_complete}"
+                )
+                print(
+                    f"N_p={plan.N_p}  N_mu={plan.N_mu}  "
+                    f"B (uint8) ~ {_fmt_bytes(plan.estimated_B_bytes)}"
+                )
+                if plan.N_p > 2**31 - 1:
+                    print("warning: N_p exceeds the int32 segment-id range", file=sys.stderr)
+                for deg in range(1, plan.d_max + 1):
+                    print(
+                        f"  d={deg}  full_orbits={plan.per_degree_full[deg]}  "
+                        f"nr_orbits={plan.per_degree_nr[deg]}"
+                    )
+            else:
+                if args.reps and args.json:
+                    raise ValueError(
+                        "--reps cannot be combined with --json "
+                        "(scpip_reps_v1 avoids flat (B, s) expansion)"
+                    )
+                if args.reps:
+                    reps = build_nrpip_reps(args.spec, **nr_kwargs)
+                    npz_path = save_reps_npz(args.out, reps)
+                    print(
+                        f"saved {npz_path}  (scpip_reps_v1, N_p={reps.N_p}, "
+                        f"N_mu={reps.N_mu}, rule={reps.rule})"
+                    )
+                else:
+                    basis = build_nrpip(
+                        args.spec, max_rows=args.max_rows, **nr_kwargs
                     )
                     npz_path = save_basis_npz(args.out, basis)
                     print(

@@ -54,10 +54,12 @@ def test_jaxpip_basis_scpip_imports_without_jax():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     code = (
         "import sys; "
-        "import jaxpip.basis, jaxpip.basis.scpip, jaxpip.basis.msa; "
+        "import jaxpip.basis, jaxpip.basis.scpip, jaxpip.basis.nrpip, jaxpip.basis.msa; "
         "assert 'jax' not in sys.modules, 'jax was imported by jaxpip.basis!'; "
         "p = jaxpip.basis.plan_global_sc_pip((2, 1, 1), d_max=4, rule='hub_sc'); "
-        "assert (p.N_p, p.N_mu) == (82, 141)"
+        "assert (p.N_p, p.N_mu) == (82, 141); "
+        "nr = jaxpip.basis.plan_nrpip((3, 1)); "
+        "assert (nr.N_p, nr.N_mu) == (10, 27)"
     )
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")

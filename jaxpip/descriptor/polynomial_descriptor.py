@@ -450,3 +450,35 @@ class PolynomialDescriptor:
             remainder_policy=remainder_policy,
             max_rem_rows=max_rem_rows,
         )
+
+    @classmethod
+    def from_nrpip(
+        cls,
+        counts: Any,
+        d_max: Optional[int] = None,
+        *,
+        k_max: Optional[int] = None,
+        prefer: str = "elementary",
+        decay_kernel: Literal["morse", "reciprocal"] = "morse",
+        alpha: float = 1.0,
+        dtype: Any = jnp.float64,
+        remainder_policy: Literal["lazy", "drop_unsupported", "error"] = "lazy",
+        max_rem_rows: int = 2_000_000,
+    ) -> "PolynomialDescriptor":
+        """Build a zero-materialization Non-Redundant PIP descriptor on the fly via ``jaxpip.basis.nrpip``."""
+        from jaxpip.basis.nrpip import build_nrpip_reps
+
+        reps = build_nrpip_reps(
+            counts,
+            d_max=d_max,
+            k_max=k_max,
+            prefer=prefer,
+        )
+        return cls.from_reps(
+            reps,
+            decay_kernel=decay_kernel,
+            alpha=alpha,
+            dtype=dtype,
+            remainder_policy=remainder_policy,
+            max_rem_rows=max_rem_rows,
+        )

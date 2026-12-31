@@ -105,7 +105,15 @@ def flatten_basis(
     return exponents, segments
 
 
-from jaxpip.basis import scpip  # noqa: E402
+from jaxpip.basis import nrpip, scpip  # noqa: E402
+from jaxpip.basis.nrpip import (  # noqa: E402
+    NRPIP_PREFERENCES,
+    NRPIPPlan,
+    build_nrpip,
+    build_nrpip_reps,
+    molien_hilbert_series,
+    plan_nrpip,
+)
 from jaxpip.basis.reps import compress_basis_to_reps, compress_flat_to_reps  # noqa: E402
 from jaxpip.basis.scpip import (  # noqa: E402
     BuildPlan,
@@ -121,8 +129,12 @@ from jaxpip.basis.scpip import (  # noqa: E402
 __all__ = [
     "BuildPlan",
     "GlobalSCPIPBasis",
+    "NRPIP_PREFERENCES",
+    "NRPIPPlan",
     "OrbitRepBasis",
     "build_global_sc_pip",
+    "build_nrpip",
+    "build_nrpip_reps",
     "build_orbit_reps",
     "compress_basis_to_reps",
     "compress_flat_to_reps",
@@ -130,7 +142,10 @@ __all__ = [
     "get_basis_info",
     "load_basis",
     "load_reps_npz",
+    "molien_hilbert_series",
+    "nrpip",
     "plan_global_sc_pip",
+    "plan_nrpip",
     "save_reps_npz",
     "scpip",
 ]

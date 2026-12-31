@@ -30,7 +30,7 @@ Core invariants:
 Distance variables $y \in \mathbb{R}^D$ (and log-space variables $u = \ln y$) are defined by `decay_kernel` and runtime parameter `alpha` ($\alpha > 0$, never stored inside basis files):
 
 | `decay_kernel` | $y_d(r_d)$ | $u_d(r_d) = \ln y_d$ |
-| :--- | :--- | :--- |
+| :---: | :---: | :---: |
 | `"morse"` (default) | $\exp(-r_d / \alpha)$ | $-r_d / \alpha$ |
 | `"reciprocal"` | $\alpha / r_d$ | $\ln \alpha - \ln r_d$ |
 
@@ -62,6 +62,7 @@ JaxPIP accepts three basis representations with identical mathematical meaning:
 4. **Built-in pure-Python basis generators (zero `jax` import required)**:
    - `jaxpip.basis.msa.generate(atom_counts, max_degree)`: reproduces MSA 2.0.1 orbit partitioning and ordering without any external binary.
    - `jaxpip.basis.scpip` (re-exported in `jaxpip.basis`): Global SC-PIP (`plan_global_sc_pip`, `build_global_sc_pip`, `build_orbit_reps`, `save_basis_json`, `save_basis_npz`, `save_reps_npz`) and centered local-cluster SC-PIP (`plan_centered_sc_pip`, `build_centered_sc_pip`, `build_centered_orbit_reps`, `save_centered_reps_npz`), pure Python + NumPy.
+   - `jaxpip.basis.nrpip` (re-exported in `jaxpip.basis`): Non-Redundant single-orbit PIP generator (`plan_nrpip`, `build_nrpip`, `build_nrpip_reps`, `molien_hilbert_series`), selecting primary and independent secondary single-orbit invariants via zero-materialization overlap-binomial symbolic orbit products and exact prime-field / Bareiss integer elimination.
 
 ### 3.1 Basis Fingerprint
 
@@ -83,6 +84,7 @@ Any change to basis content, shape, surviving orbits, or polynomial ordering alt
   - `from_flat(basis_matrix, poly_seg_ids, decay_kernel="morse", alpha=1.0, dtype=jnp.float64)`
   - `from_reps(reps_or_counts, ..., alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (accepts an `OrbitRepBasis`, a `scpip_reps_v1` dict, or raw CSR arrays; `remainder_policy` is `"lazy"`, `"drop_unsupported"`, or `"error"`)
   - `from_scpip(stoichiometry, d_max=None, k_max=4, rule="connected", *, d_max_by_k=None, alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (built-in via `jaxpip.basis.scpip.build_orbit_reps` directly into `from_reps`; no external package required)
+  - `from_nrpip(stoichiometry, d_max=None, *, k_max=None, prefer="elementary", alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (built-in via `jaxpip.basis.nrpip.build_nrpip_reps` directly into `from_reps`; zero flat `B` allocation)
   - Rejects non-floating `dtype` (`ValueError`) and unknown `decay_kernel` (`KeyError`); warns if `dtype == jnp.float64` while `jax_enable_x64` is False.
   - `__call__(xyz) -> (P,)`
   - Properties: `feature_dim -> P`, `basis_info: BasisInfo`, `kept_poly_indices` (`int32`), `dropped_orbit_indices` (`int32`), plus lazy backward-compatible `@property` accessors `basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`). On zero-materialization (`from_reps` / `from_scpip`) descriptors, accessing `basis_matrix` or `poly_seg_ids` intentionally raises `RuntimeError` to prevent accidental huge dense allocation.
@@ -107,6 +109,8 @@ Any change to basis content, shape, surviving orbits, or polynomial ordering alt
   - `jaxpip scpip build SPEC OUT [--rule ...] [--d-max D | --d-max-by-k ...] [--k-max K] [--reps | --json]`
   - `jaxpip scpip plan-centered SPEC [--rule connected|hub_sc|center_hub] [--d-max D | --d-max-by-k ...] [--k-max K] [--max-chords C]`
   - `jaxpip scpip build-centered SPEC OUT [--rule ...] [--d-max D | --d-max-by-k ...] [--k-max K] [--max-chords C]`
+  - `jaxpip nrpip plan SPEC [--d-max D] [--k-max K] [--prefer elementary|power_sum]`
+  - `jaxpip nrpip build SPEC OUT [--d-max D] [--k-max K] [--prefer elementary|power_sum] [--reps | --json]`
   - `jaxpip bas2json BAS_FILE [JSON_FILE] [--gz]`
   - `jaxpip convert INPUT_FILE OUTPUT_FILE` (`.BAS`/`.json`/`.json.gz`/flat `.npz` -> `.json`/`.json.gz`/flat `.npz`; rejects `scpip_reps_v1` / `centered_scpip_reps_v1` `.npz` with a clear `ValueError`)
   - `jaxpip compress INPUT_FILE OUTPUT_FILE [--mol COUNTS]` (`.json`/`.json.gz`/flat `.npz` -> `scpip_reps_v1` `.npz`)
@@ -142,7 +146,7 @@ On `from_file(basis_file, model_file)`:
 Remaining higher-degree irreducible orbits ($M_{\text{irr}}$ monomials across $N_{\text{irr}}$ orbits) are dispatched as follows:
 
 | Backend | Selection Condition | Mechanism & Characteristics |
-| :--- | :--- | :--- |
+| :---: | :---: | :---: |
 | **`star_chord`** / **`star_chord+<rem>`** | Flat path: $M_{\text{irr}} \ge 20{,}000$, average irreducible orbit size $\ge 32$, readout work $n_{\text{feat}} n_{\text{out}} \le 8 M_{\text{saved}} d_{\text{max}}$, and Star-Chord compiles $\ge 20{,}000$ monomials (lazily compiled for `pure_lax` when $M_{\text{irr}} \ge 1{,}024$). Representative path (`from_reps`): always compiled directly from CSR reps. | Infers atom equivalence blocks (or uses explicit `counts`) and rewrites eligible irreducible orbits into $O(N^2)$–$O(N^3)$ 2D BLAS contractions via 1-hub arbitrary-arity stars ($S$), directed non-backtracking cavity bridges & two-hop arms ($E_{u \to v}$), two-path chord cores ($T$), incremental injective ring-product closure, plus native zero-cancellation 6-edge $K_4$ clique contraction (`k4_e6`, condition number `1.0`, $O(N^2)$ chunked memory) (`_star_chord.py`). Uses sparse ELLPACK/COO readout (`_compile_sparse_linear`, avoiding $>99\%$ zero multiplies) with lazy `readout_w`, CPU L3 batch tiling (`_CPU_CACHE_BUDGET_BYTES = 20 MiB`), and GPU VRAM batch tiling (`_build_gpu_vram_tiled_sc`). Every candidate orbit must pass compile-time FP64 verification (2-point `rtol <= 1e-13` on flat path; 3-point zero-memory `rtol <= 1e-12` on `from_reps`) plus a dtype-aware cancellation guard; rejected orbits fall back via `stitch_perm` (or `remainder_policy`). |
 | **GPU adaptive `star_chord`** | GPU + Pallas-Triton supported (`sm_80+`) + pure `star_chord` + $M_{\text{irr}} > 4{,}096$ (flat path) | Uses single-launch `PallasOrbitEvaluator` for small batches ($B < 8$, `_GPU_STAR_CHORD_MIN_BATCH = 8`) and VRAM-tiled $O(N^3)$ Star-Chord for $B \ge 8$. Pre-Ampere GPUs (`sm_70` / `sm_75`) and `from_reps` plans use pure Star-Chord. |
 | **`pallas`** | GPU + Pallas-Triton supported (`sm_80+`) + $M_{\text{irr}} > 4{,}096$ | `pl.pallas_call(..., backend="triton")` fused orbit forward (`grid[0] = N_tiles`, `grid[1] = grid_b`) + `b1_kernel` for $B=1$; backward uses 3D multi-split privatized atomics (FP64 / large $D$) or chunked zero-atomic cuBLAS SGEMM (FP32, $B \ge 32$, $M_{\text{irr}} > 32{,}768$, $D \le 96$), with L2-aware batch tiling for huge $M_{\text{irr}}$. Capability is queried at plan construction from device 0; missing or malformed metadata fails closed to `cpu_scan` / `xla`. |

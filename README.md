@@ -58,6 +58,16 @@ $ jaxpip scpip plan-centered "1 30 18 30 27" --d-max 5 --k-max 4
 $ jaxpip scpip build-centered "1 30 18 30 27" hmx_d5_centered_reps.npz --d-max 5 --k-max 4
 ```
 
+Generate a Non-Redundant single-orbit PIP (NR-PIP) basis directly (primary and
+independent secondary single-orbit invariants for compact NR-PIP-NN inputs,
+supporting zero-materialization `--reps`):
+
+```bash
+$ jaxpip nrpip plan "3 1"
+$ jaxpip nrpip build "3 1" h3s_nr.npz --json
+$ jaxpip nrpip build "16 34" c16h34_d4_nr_reps.npz --d-max 4 --k-max 4 --reps
+```
+
 Compress an existing `.json`, `.json.gz`, or flat `.npz` basis (PIP, SC-PIP, or
 multi-orbit FI) into a compact zero-materialization `scpip_reps_v1` `.npz`
 archive:
@@ -140,9 +150,12 @@ descriptor = PolynomialDescriptor.from_file(
     remainder_policy="lazy",
 )
 
-# Or compile a Global SC-PIP directly on the fly (built into jaxpip.basis.scpip)
+# Or compile a Global SC-PIP / Non-Redundant PIP directly on the fly
 descriptor = PolynomialDescriptor.from_scpip(
     (16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0, dtype=jnp.float64
+)
+descriptor_nr = PolynomialDescriptor.from_nrpip(
+    (3, 1), alpha=1.0, dtype=jnp.float64
 )
 ```
 
@@ -323,7 +336,7 @@ Also, the onnx model can be visualized in [Netron](https://netron.app).
 The C API has two interchangeable backend implementations:
 
 | Backend | Source | Runtime dependency |
-| --- | --- | --- |
+| :---: | :---: | :---: |
 | ONNX Runtime | [`c_api/jaxpip_ort.cpp`](c_api/jaxpip_ort.cpp) | ONNX Runtime |
 | OpenVINO | [`c_api/jaxpip_ov.cpp`](c_api/jaxpip_ov.cpp) | OpenVINO |
 

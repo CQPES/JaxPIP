@@ -2,13 +2,14 @@
 name: jaxpip
 description: >-
   Build, train, evaluate, and deploy molecular potential energy surface (PES)
-  models with JaxPIP (Permutation Invariant Polynomials, Fundamental Invariants,
-  and Global SC-PIPs in JAX). Use when generating or loading PIP/FI basis sets
-  (.json, .json.gz, .npz, or flat arrays), building or training
-  PolynomialLinearModel or PolynomialNeuralNetwork models, computing batched
-  energies, analytical forces, or Hessians (including DMC/MD workloads),
-  attaching ASE JaxPIPCalculator, or exporting strict FP64 ONNX models for the
-  C/C++/Fortran (ONNX Runtime / OpenVINO) API.
+  models with JaxPIP (Permutation Invariant Polynomials, Non-Redundant PIPs,
+  Fundamental Invariants, and Global SC-PIPs in JAX). Use when generating or
+  loading PIP / NR-PIP / SC-PIP / FI basis sets (.json, .json.gz, .npz,
+  scpip_reps_v1, or flat arrays), building or training PolynomialLinearModel or
+  PolynomialNeuralNetwork models, computing batched energies, analytical forces,
+  or Hessians (including DMC/MD workloads), attaching ASE JaxPIPCalculator, or
+  exporting strict FP64 ONNX models for the C/C++/Fortran (ONNX Runtime /
+  OpenVINO) API.
 ---
 
 # JaxPIP User Skill
@@ -61,9 +62,10 @@ jaxpip scpip build "16 34" c16h34_d5_hub_reps.npz --d-max 5 --k-max 4 --rule hub
 jaxpip scpip build-centered "1 30 18 30 27" hmx_d5_centered_reps.npz --d-max 5 --k-max 4
 
 # Generate a Non-Redundant single-orbit PIP (NR-PIP) basis for compact NR-PIP-NN models
+# (d_max omitted -> auto-completes invariant ring for N <= 5, |G| <= 24 or all-distinct atoms)
 jaxpip nrpip plan "3 1"
-jaxpip nrpip build "3 1" h3s_nr.npz --json
-jaxpip nrpip build "16 34" c16h34_d4_nr_reps.npz --d-max 4 --k-max 4 --reps
+jaxpip nrpip build "H H H S" h3s_nr.npz --json
+jaxpip nrpip build "16 34" c16h34_d4_nr_reps.npz --d-max 4 --k-max 4 --prefer elementary --reps
 
 # Convert between .BAS, .json, .json.gz, and flat compressed .npz
 jaxpip convert CH4_d5.json.gz CH4_d5.npz
@@ -95,12 +97,18 @@ desc = PolynomialDescriptor.from_file(
 # s: (M,) non-decreasing contiguous segment IDs covering 0 .. P-1
 desc = PolynomialDescriptor.from_flat(B, s, decay_kernel="morse", alpha=1.0, dtype=jnp.float64)
 
-# Zero-materialization from built-in jaxpip.basis.scpip or CSR orbit reps (OrbitRepBasis / dict / arrays)
+# Zero-materialization from built-in jaxpip.basis.scpip / nrpip or CSR orbit reps (OrbitRepBasis / dict / arrays)
 from jaxpip.basis.scpip import build_orbit_reps
+from jaxpip.basis.nrpip import build_nrpip, build_nrpip_reps, molien_hilbert_series, plan_nrpip
+
 reps = build_orbit_reps((16, 34), d_max=5, k_max=4, rule="hub_sc")
 desc = PolynomialDescriptor.from_reps(reps, alpha=2.0, remainder_policy="lazy")
 desc = PolynomialDescriptor.from_scpip((16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0)
-desc_nr = PolynomialDescriptor.from_nrpip((3, 1), alpha=1.0)
+
+# Non-Redundant single-orbit PIPs (primary + independent secondary invariants for NR-PIP-NN):
+nr_plan = plan_nrpip("H H H S")  # auto-complete for N<=5, |G|<=24 -> N_p=10 (1 const + 9 NR), N_mu=27
+desc_nr = PolynomialDescriptor.from_nrpip("H H H S", alpha=1.0)
+desc_nr_big = PolynomialDescriptor.from_nrpip((16, 34), d_max=4, k_max=4, prefer="elementary", alpha=2.0)
 
 # Or directly from the pure-Python MSA generator (no jax import needed for msa.generate)
 from jaxpip.basis.msa import generate
@@ -108,9 +116,13 @@ basis = generate((4, 1), max_degree=5)
 desc = PolynomialDescriptor(basis, alpha=1.0, decay_kernel="morse", dtype=jnp.float64)
 ```
 
-Format guidance:
+Format & basis-family guidance:
+- **Choosing a built-in generator** (all pure Python + NumPy, zero `jax` import required):
+  - `jaxpip.basis.msa` (`jaxpip gen`): full orbit space up to `max_degree`; complete linear basis for small molecules ($N \le 8$).
+  - `jaxpip.basis.scpip` (`jaxpip scpip` / `from_scpip`): topological local pruning (`rule="hub_sc" | "connected"` + `k_max` / `d_max_by_k`) for both linear and NN models up to hundreds of atoms.
+  - `jaxpip.basis.nrpip` (`jaxpip nrpip` / `from_nrpip`): algebraic invariant-ring quotient pruning (`R_+ / R_+^2`) emitting pure **connected single-orbit** primary + independent secondary PIPs for compact **NR-PIP-NN** input layers (Lu & Li 2016). `d_max=None` auto-completes small groups ($N \le 5, \lvert G \rvert \le 24$, or all-distinct atoms); larger systems require explicit `d_max` (optionally paired with `k_max=4` for lossless Star-Chord `k4_e6` compilation, and `prefer="elementary"` [default square-free + `hub_sc` priority] or `"power_sum"`).
 - Use flat `.npz` (or `from_flat`) for medium/large flat bases (> 50,000 monomials): initialization is up to 30x–50x faster than parsing nested JSON.
-- Use `scpip_reps_v1` `.npz` (`from_reps`, `from_scpip`, or `jaxpip compress` / `jaxpip.basis.compress_basis_to_reps`) for huge molecules (tens to hundreds of atoms, billions–trillions of monomials) or ultra-compact FI/SC-PIP storage: Star-Chord (including native zero-cancellation 6-edge $K_4$ contraction `k4_e6`, closing all $k_{\max} = 4$ bases losslessly across arbitrary degree within the work cap) compiles directly from orbit representatives without allocating `(M, D)`. For $N > 64$, analytical forces also skip the dense `(N, D)` incidence matrix via sparse index accumulation.
+- Use `scpip_reps_v1` `.npz` (`from_reps`, `from_scpip`, `from_nrpip`, `jaxpip {scpip,nrpip} build --reps`, or `jaxpip compress` / `jaxpip.basis.compress_basis_to_reps`) for huge molecules (tens to hundreds of atoms, billions–trillions of monomials) or ultra-compact NR-PIP/SC-PIP/FI storage: Star-Chord (including native zero-cancellation 6-edge $K_4$ contraction `k4_e6`, closing all $k_{\max} = 4$ bases losslessly across arbitrary degree within the work cap) compiles directly from orbit representatives without allocating `(M, D)`. For $N > 64$, analytical forces also skip the dense `(N, D)` incidence matrix via sparse index accumulation.
 - `.json` / `.json.gz` and flat `.npz` representing the same basis produce identical descriptors, predictions, and `basis_sha256` fingerprints. `scpip_reps_v1` `.npz` yields identical descriptors and predictions, while using a compact `reps_v1:` fingerprint (reload a `reps_v1` checkpoint with the same `*_reps.npz`).
 
 ---
@@ -299,7 +311,8 @@ onnxsim model_ef_fp64.onnx model_ef_fp64.sim.onnx --enable-onnxruntime-optimizat
 | `UserWarning: JAX x64 is not enabled` | `PolynomialDescriptor(..., dtype=jnp.float64)` created before enabling x64 | Put `jax.config.update("jax_enable_x64", True)` at the top of the script. |
 | `TypeError: unhashable type: 'jaxlib...'` on `jax.jit(model.get_energy)` | Bound method captures `model` containing non-hashable JAX arrays on `_plan` | Use `jax.jit(lambda x: model.get_energy(x))` or `@eqx.filter_jit`. |
 | `ValueError: Checkpoint basis mismatch` | Loaded basis file differs in content, orbit order, or `remainder_policy` (or mixes flat vs `scpip_reps_v1`) from the checkpoint's `basis_sha256` | Pass the exact basis file (matching `.json`/`.json.gz`/flat `.npz`, or matching `*_reps.npz`) used to save the model. |
-| `RuntimeError: ... zero-materialization ...` on `desc.basis_matrix` / `desc.poly_seg_ids` | Accessed dense flat arrays on a descriptor created via `from_reps` / `from_scpip` / `scpip_reps_v1` | Evaluate `desc(xyz)` or inspect `desc.basis_info` / `desc.kept_poly_indices` directly; never materialize flat `(B, s)` for zero-mat bases. |
+| `RuntimeError: ... zero-materialization ...` on `desc.basis_matrix` / `desc.poly_seg_ids` | Accessed dense flat arrays on a descriptor created via `from_reps` / `from_scpip` / `from_nrpip` / `scpip_reps_v1` | Evaluate `desc(xyz)` or inspect `desc.basis_info` / `desc.kept_poly_indices` directly; never materialize flat `(B, s)` for zero-mat bases. |
+| `ValueError: d_max is required for stoichiometry ...` in `nrpip` | Omitted `d_max` / `--d-max` on a system with $N > 5$ or $\lvert G \rvert > 24$ | Pass an explicit degree cap (e.g., `d_max=4`, optionally with `k_max=4` for large molecules). |
 | `NotImplementedError: MLIR translation rule for primitive 'jax.numpy.exp'` | `jax2onnx` was imported before running regular JAX or a jitted wrapper was reused after `to_onnx` | Import `jax2onnx` only after regular JAX execution, and wrap exports in dedicated `@eqx.filter_jit` functions. |
 | ONNX Runtime error expecting `float` instead of `double` | Omitted `enable_double_precision=True` in `jax2onnx.to_onnx` | Always pass `enable_double_precision=True` for FP64 models and `c_api`. |
 | GPU memory pressure during mixed workloads / benchmarks | JAX preallocates ~75% GPU VRAM by default | Set `XLA_PYTHON_CLIENT_PREALLOCATE=false` in the environment. |

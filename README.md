@@ -155,8 +155,30 @@ descriptor = PolynomialDescriptor.from_scpip(
     (16, 34), d_max=5, k_max=4, rule="hub_sc", alpha=2.0, dtype=jnp.float64
 )
 descriptor_nr = PolynomialDescriptor.from_nrpip(
-    (3, 1), alpha=1.0, dtype=jnp.float64
+    "H H H S", alpha=1.0, dtype=jnp.float64  # auto-completes 1 const + 9 NR-PIPs for A3B
 )
+```
+
+Pure-Python/NumPy basis planning and export (no `jax` import required) are also
+available directly under `jaxpip.basis.scpip` and `jaxpip.basis.nrpip`:
+
+```python
+from jaxpip.basis.nrpip import (
+    build_nrpip,
+    build_nrpip_reps,
+    molien_hilbert_series,
+    plan_nrpip,
+    save_basis_json,
+    save_reps_npz,
+)
+
+plan = plan_nrpip("H H H S")  # N_p=10 (1 const + 9 NR), N_mu=27, is_ring_complete=True
+basis = build_nrpip("H H H S")
+save_basis_json("h3s_nr.json.gz", basis)
+
+# Large-molecule zero-materialization NR-PIP representatives (prefer="elementary" | "power_sum")
+reps = build_nrpip_reps((16, 34), d_max=4, k_max=4, prefer="elementary")
+save_reps_npz("c16h34_d4_nr_reps.npz", reps)
 ```
 
 ```python
@@ -420,5 +442,6 @@ BSD 2-Clause License
 - (2) Nandi, A.; Qu, C.; Bowman, J. M. Using Gradients in Permutationally Invariant Polynomial Potential Fitting: A Demonstration for CH4 Using as Few as 100 Configurations. _J. Chem. Theory Comput._ **2019**, _15_ (5), 2826–2835. https://doi.org/10.1021/acs.jctc.9b00043.
 - (3) Jiang, B.; Guo, H. Permutation Invariant Polynomial Neural Network Approach to Fitting Potential Energy Surfaces. _J. Chem. Phys._ **2013**, _139_ (5). https://doi.org/10.1063/1.4817187.
 - (4) Li, J.; Jiang, B.; Guo, H. Permutation Invariant Polynomial Neural Network Approach to Fitting Potential Energy Surfaces. II. Four-Atom Systems. _J. Chem. Phys._ **2013**, _139_ (20). https://doi.org/10.1063/1.4832697.
-- (5) Drehwald, M. S.; Jamali, A.; Vargas-Hernández, R. A. MOLPIPx: An End-to-End Differentiable Package for Permutationally Invariant Polynomials in Python and Rust. _J. Chem. Phys._ **2025**, _162_ (8). https://doi.org/10.1063/5.0250837.
-- (6) Li, J.; Song, K.; Guo, H.; Li, J. Efficient Tensorized Evaluation of Permutation Invariant Polynomials for Representing Potential Energy Surfaces. _J. Chem. Theory Comput_. **2026**, _22_ (19), 9940–9953. https://doi.org/10.1021/acs.jctc.6c01659.
+- (5) Lu, D.; Li, J. Full-Dimensional Global Potential Energy Surfaces Describing Abstraction and Exchange for the H + H2S Reaction. _J. Chem. Phys._ **2016**, _145_ (1), 014303. https://doi.org/10.1063/1.4954765.
+- (6) Drehwald, M. S.; Jamali, A.; Vargas-Hernández, R. A. MOLPIPx: An End-to-End Differentiable Package for Permutationally Invariant Polynomials in Python and Rust. _J. Chem. Phys._ **2025**, _162_ (8). https://doi.org/10.1063/5.0250837.
+- (7) Li, J.; Song, K.; Guo, H.; Li, J. Efficient Tensorized Evaluation of Permutation Invariant Polynomials for Representing Potential Energy Surfaces. _J. Chem. Theory Comput_. **2026**, _22_ (19), 9940–9953. https://doi.org/10.1021/acs.jctc.6c01659.

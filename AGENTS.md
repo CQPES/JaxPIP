@@ -6,7 +6,7 @@ Read `SPEC.md` completely before designing, modifying, or reviewing any code in 
 
 ## 1. Project Scope
 
-JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI / SC-PIP) evaluation library in JAX, with linear and neural-network PES models, analytical forces and Hessians, ASE integration, strict FP64 ONNX export, and C/C++/Fortran runtimes.
+JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / NR-PIP / FI / SC-PIP) evaluation library in JAX, with linear and neural-network PES models, analytical forces and Hessians, ASE integration, strict FP64 ONNX export, and C/C++/Fortran runtimes.
 
 ---
 
@@ -17,7 +17,7 @@ JaxPIP is a data-driven, tensorized Permutation Invariant Polynomial (PIP / FI /
 1. **Preserve Public API & Checkpoint Compatibility**
    - Keep `PolynomialDescriptor`, `PolynomialLinearModel`, `PolynomialNeuralNetwork`, `FeatureScaler`, `ISRU`, `JaxPIPCalculator`, `jaxpip.basis`, CLI commands, and `c_api/jaxpip.h` backward-compatible.
    - Never alter the Equinox PyTree leaf layout of `PolynomialLinearModel`, `PolynomialNeuralNetwork`, or `FeatureScaler`. Legacy `.eqx` checkpoints without `basis_sha256` must keep loading cleanly.
-   - Keep `PolynomialDescriptor.basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`) working as lazy `@property` accessors on flat/JSON plans, and keep the intentional `RuntimeError` guard on zero-materialization (`from_reps` / `from_scpip`) plans so callers never accidentally expand gigabyte dense matrices.
+   - Keep `PolynomialDescriptor.basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`) working as lazy `@property` accessors on flat/JSON plans, and keep the intentional `RuntimeError` guard on zero-materialization (`from_reps` / `from_scpip` / `from_nrpip`) plans so callers never accidentally expand gigabyte dense matrices.
 2. **Pin `Precision.HIGHEST` Everywhere**
    - Every JAX matmul, dot product, and einsum must use `_mm_hi(...)` or explicit `precision=jax.lax.Precision.HIGHEST` so NVIDIA Tensor Core GPUs never silently downgrade FP32 to 10-bit TF32.
    - Use `_mm_hi` (calling the pre-monkeypatch `_ORIG_JNP_MATMUL`) rather than bare `jnp.matmul` so `jax2onnx`'s `JnpMatmulPlugin` cannot break `vmap` or reverse-mode AD.

@@ -6,7 +6,7 @@ This document is the authoritative specification for JaxPIP's mathematical defin
 
 ## 1. Mission & Design Contract
 
-JaxPIP evaluates arbitrary polynomial-based permutation invariant descriptors (MSA PIPs, Fundamental Invariants (FIs), Global SC-PIPs, etc.) and derived potential energy surface (PES) models in JAX from a single, basis-agnostic data representation: either a flat `(B, s)` exponent matrix and segment vector (`InvariantBasis` JSON or flat `.npz`), or a zero-materialization CSR orbit-representative archive (`scpip_reps_v1` `.npz`).
+JaxPIP evaluates arbitrary polynomial-based permutation invariant descriptors (MSA PIPs, Non-Redundant PIPs (NR-PIPs), Fundamental Invariants (FIs), Global SC-PIPs, etc.) and derived potential energy surface (PES) models in JAX from a single, basis-agnostic data representation: either a flat `(B, s)` exponent matrix and segment vector (`InvariantBasis` JSON or flat `.npz`), or a zero-materialization CSR orbit-representative archive (`scpip_reps_v1` `.npz`).
 
 Core invariants:
 1. **Basis-agnostic, data-driven**: No per-molecule code generation and no basis-family flags. Any valid `(B, s)`, `InvariantBasis`, or `scpip_reps_v1` orbit-representative archive feeds the same descriptor, model, AD, ASE, ONNX, and C/Fortran pipeline.
@@ -55,14 +55,14 @@ JaxPIP accepts three basis representations with identical mathematical meaning:
    - `B`: 2-D integer array `(M, D)`, $M \ge 1$, values in `[0, 255]` (`uint8`), with $D = N(N-1)/2$ verified via exact perfect-square check `root * root == 8 * D + 1`.
    - `s`: 1-D integer array `(M,)` (`int32`), non-decreasing, covering `0 .. P - 1` contiguously with no empty segments.
    - Violations raise `ValueError` in `from_flat` and `RuntimeError` in `from_file`.
-3. **Zero-materialization CSR orbit representatives (`scpip_reps_v1` `.npz`, `from_reps`, or `from_scpip`)**:
+3. **Zero-materialization CSR orbit representatives (`scpip_reps_v1` `.npz`, `from_reps`, `from_scpip`, or `from_nrpip`)**:
    - Stores one sparse canonical representative per $G$-orbit in CSR format without ever materializing the global $(M, D)$ matrix `B`.
    - `.npz` keys (`allow_pickle=False`): `format="scpip_reps_v1"`, `counts` (`int32`, contiguous element block sizes summing to $N$), `rep_offsets` (`int32`/`int64`, length $R+1$), `rep_edges` (`int32`, upper-triangular edge indices in $[0, D)$), `rep_exps` (`uint8`, positive exponents in $[1, 255]$), `orbit_lens` (`int64`, exact orbit sizes), plus optional `poly_of_orbit` (`int32`, mapping $R$ orbits to $P$ output polynomials) and `coeff_of_orbit` (`float64`, linear orbit multiplicities/weights for multi-orbit FIs).
-   - Produced natively by `jaxpip.basis.scpip.build_orbit_reps` / `save_reps_npz` (or `jaxpip scpip build ... --reps`), or losslessly compressed from any existing `.json`/`.json.gz`/flat `.npz` PIP, SC-PIP, or FI basis via `jaxpip.basis.compress_basis_to_reps` / `compress_flat_to_reps` (or `jaxpip compress`).
+   - Produced natively by `jaxpip.basis.scpip.build_orbit_reps` / `jaxpip.basis.nrpip.build_nrpip_reps` / `save_reps_npz` (or `jaxpip {scpip,nrpip} build ... --reps`), or losslessly compressed from any existing `.json`/`.json.gz`/flat `.npz` PIP, NR-PIP, SC-PIP, or FI basis via `jaxpip.basis.compress_basis_to_reps` / `compress_flat_to_reps` (or `jaxpip compress`).
 4. **Built-in pure-Python basis generators (zero `jax` import required)**:
    - `jaxpip.basis.msa.generate(atom_counts, max_degree)`: reproduces MSA 2.0.1 orbit partitioning and ordering without any external binary.
    - `jaxpip.basis.scpip` (re-exported in `jaxpip.basis`): Global SC-PIP (`plan_global_sc_pip`, `build_global_sc_pip`, `build_orbit_reps`, `save_basis_json`, `save_basis_npz`, `save_reps_npz`) and centered local-cluster SC-PIP (`plan_centered_sc_pip`, `build_centered_sc_pip`, `build_centered_orbit_reps`, `save_centered_reps_npz`), pure Python + NumPy.
-   - `jaxpip.basis.nrpip` (re-exported in `jaxpip.basis`): Non-Redundant single-orbit PIP generator (`plan_nrpip`, `build_nrpip`, `build_nrpip_reps`, `molien_hilbert_series`), selecting primary and independent secondary single-orbit invariants via zero-materialization overlap-binomial symbolic orbit products and exact prime-field / Bareiss integer elimination.
+   - `jaxpip.basis.nrpip` (re-exported in `jaxpip.basis`): Non-Redundant single-orbit PIP generator (`plan_nrpip`, `build_nrpip`, `build_nrpip_reps`, `molien_hilbert_series`), selecting primary and independent secondary connected single-orbit invariants ($R_+ / R_+^2$, unit orbit weights, zero duplicate rows) via zero-materialization overlap-binomial symbolic orbit products and exact dual-prime / Bareiss integer elimination. Supports automatic ring completion (`d_max=None`) for small permutation groups ($N \le 5, \lvert G \rvert \le 24$ or $\lvert G \rvert = 1$), explicit `d_max` and optional `k_max` ideal filtering for large systems, and `prefer="elementary" | "power_sum"` priority policies.
 
 ### 3.1 Basis Fingerprint
 
@@ -87,7 +87,7 @@ Any change to basis content, shape, surviving orbits, or polynomial ordering alt
   - `from_nrpip(stoichiometry, d_max=None, *, k_max=None, prefer="elementary", alpha=1.0, decay_kernel="morse", dtype=jnp.float64, remainder_policy="lazy", max_rem_rows=2_000_000)` (built-in via `jaxpip.basis.nrpip.build_nrpip_reps` directly into `from_reps`; zero flat `B` allocation)
   - Rejects non-floating `dtype` (`ValueError`) and unknown `decay_kernel` (`KeyError`); warns if `dtype == jnp.float64` while `jax_enable_x64` is False.
   - `__call__(xyz) -> (P,)`
-  - Properties: `feature_dim -> P`, `basis_info: BasisInfo`, `kept_poly_indices` (`int32`), `dropped_orbit_indices` (`int32`), plus lazy backward-compatible `@property` accessors `basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`). On zero-materialization (`from_reps` / `from_scpip`) descriptors, accessing `basis_matrix` or `poly_seg_ids` intentionally raises `RuntimeError` to prevent accidental huge dense allocation.
+  - Properties: `feature_dim -> P`, `basis_info: BasisInfo`, `kept_poly_indices` (`int32`), `dropped_orbit_indices` (`int32`), plus lazy backward-compatible `@property` accessors `basis_matrix` (`uint8`) and `poly_seg_ids` (`int32`). On zero-materialization (`from_reps` / `from_scpip` / `from_nrpip`) descriptors, accessing `basis_matrix` or `poly_seg_ids` intentionally raises `RuntimeError` to prevent accidental huge dense allocation.
 - **`PolynomialLinearModel(eqx.Module)`** (`jaxpip.model`):
   - Fields (frozen leaf layout): `descriptor` (static), `coeffs: jax.Array` `(P,)`, `dtype` (static).
   - Methods: `update_coeffs(new_coeffs)`, `get_energy(xyz)`, `get_energy_and_forces(xyz)`, `get_hessian(xyz)`, `save(model_file)`, `from_file(basis_file, model_file, *, remainder_policy=None, max_rem_rows=None)`.
@@ -110,7 +110,7 @@ Any change to basis content, shape, surviving orbits, or polynomial ordering alt
   - `jaxpip scpip plan-centered SPEC [--rule connected|hub_sc|center_hub] [--d-max D | --d-max-by-k ...] [--k-max K] [--max-chords C]`
   - `jaxpip scpip build-centered SPEC OUT [--rule ...] [--d-max D | --d-max-by-k ...] [--k-max K] [--max-chords C]`
   - `jaxpip nrpip plan SPEC [--d-max D] [--k-max K] [--prefer elementary|power_sum]`
-  - `jaxpip nrpip build SPEC OUT [--d-max D] [--k-max K] [--prefer elementary|power_sum] [--reps | --json]`
+  - `jaxpip nrpip build SPEC OUT [--d-max D] [--k-max K] [--prefer elementary|power_sum] [--reps | --json] [--max-rows M] [--compresslevel {0..9}]`
   - `jaxpip bas2json BAS_FILE [JSON_FILE] [--gz]`
   - `jaxpip convert INPUT_FILE OUTPUT_FILE` (`.BAS`/`.json`/`.json.gz`/flat `.npz` -> `.json`/`.json.gz`/flat `.npz`; rejects `scpip_reps_v1` / `centered_scpip_reps_v1` `.npz` with a clear `ValueError`)
   - `jaxpip compress INPUT_FILE OUTPUT_FILE [--mol COUNTS]` (`.json`/`.json.gz`/flat `.npz` -> `scpip_reps_v1` `.npz`)
